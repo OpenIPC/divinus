@@ -984,6 +984,29 @@ void respond_request(http_request_t *req) {
         return;
     }
 
+    if (EQUALS(req->uri, "/api/speak")) {
+        /* Talk-back: the body is raw 16 kHz mono signed 16-bit PCM */
+        int ok = EXIT_FAILURE, volume = -1;
+#if defined(__ARM_PCS_VFP)
+        if (plat == HAL_PLATFORM_I3 && app_config.audio_enable) {
+            char *vol = req->query ? strstr(req->query, "volume=") : NULL;
+            if (vol) ok = (volume = i3_speaker_volume(atoi(vol + 7))) < 0;
+            if (EQUALS(req->method, "POST") &&
+                req->paysize >= 2 && req->total >= req->header_len + req->paysize)
+                ok = i3_speaker_write((short*)req->payload, req->paysize / 2);
+            volume = i3_speaker_volume(-1);
+        }
+#endif
+        respLen = sprintf(response,
+            "HTTP/1.1 %s\r\n"
+            "Content-Type: application/json;charset=UTF-8\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+            "{\"ok\":%s,\"volume\":%d}", ok ? "503 Service Unavailable" : "200 OK",
+            ok ? "false" : "true", volume);
+        send_and_close(req->clntFd, response, respLen);
+        return;
+    }
     if (EQUALS(req->uri, "/api/cmd")) {
         int result = -1;
         if (req->query) {
