@@ -1642,9 +1642,10 @@ void respond_request(http_request_t *req) {
                        longer format unterminated over what was there before. */
                     snprintf(timefmt, sizeof(timefmt), "%.32s", value);
                 } else if (EQUALS(key, "ts")) {
-                    short result = strtol(value, &remain, 10);
+                    long long result = strtoll(value, &remain, 10);
                     if (remain == value) continue;
                     t.tv_sec = result;
+                    t.tv_nsec = 0;
                     clock_settime(CLOCK_REALTIME, &t);
                 }
             }
@@ -1655,7 +1656,7 @@ void respond_request(http_request_t *req) {
             "Content-Type: application/json;charset=UTF-8\r\n"
             "Connection: close\r\n"
             "\r\n"
-            "{\"fmt\":\"%s\",\"ts\":%zu}", timefmt, t.tv_sec);
+            "{\"fmt\":\"%s\",\"ts\":%lld}", timefmt, (long long)t.tv_sec);
         send_and_close(req->clntFd, response, respLen);
         return;
     }
