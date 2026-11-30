@@ -172,6 +172,14 @@ int app_config_save(void) {
     fprintf(file, "  profile: %d\n", app_config.mp4_profile);
     fprintf(file, "  bitrate: %d\n", app_config.mp4_bitrate);
 
+    fprintf(file, "sub:\n");
+    fprintf(file, "  enable: %s\n", app_config.sub_enable ? "true" : "false");
+    fprintf(file, "  width: %d\n", app_config.sub_width);
+    fprintf(file, "  height: %d\n", app_config.sub_height);
+    fprintf(file, "  gop: %d\n", app_config.sub_gop);
+    fprintf(file, "  bitrate: %d\n", app_config.sub_bitrate);
+    fprintf(file, "  rtsp_port: %d\n", app_config.sub_rtsp_port);
+
     fprintf(file, "osd:\n");
     fprintf(file, "  enable: %s\n", app_config.osd_enable ? "true" : "false");
     for (char i = 0; i < MAX_OSD; i++) {
@@ -271,6 +279,12 @@ enum ConfigError app_config_parse(void) {
     app_config.mp4_enable = false;
 
     app_config.mjpeg_enable = false;
+    app_config.sub_enable = false;
+    app_config.sub_width = 640;
+    app_config.sub_height = 360;
+    app_config.sub_gop = 30;
+    app_config.sub_bitrate = 512;
+    app_config.sub_rtsp_port = 555;
     app_config.mjpeg_fps = 15;
     app_config.mjpeg_width = 640;
     app_config.mjpeg_height = 360;
@@ -414,6 +428,13 @@ enum ConfigError app_config_parse(void) {
     parse_int(&ini, "isp", "antiflicker", -1, 60, &app_config.antiflicker);
 
     parse_bool(&ini, "mdns", "enable", &app_config.mdns_enable);
+
+    parse_bool(&ini, "sub", "enable", &app_config.sub_enable);
+    parse_int(&ini, "sub", "width", 160, INT_MAX, &app_config.sub_width);
+    parse_int(&ini, "sub", "height", 120, INT_MAX, &app_config.sub_height);
+    parse_int(&ini, "sub", "gop", 1, INT_MAX, &app_config.sub_gop);
+    parse_int(&ini, "sub", "bitrate", 32, INT_MAX, &app_config.sub_bitrate);
+    parse_int(&ini, "sub", "rtsp_port", 1, USHRT_MAX, &app_config.sub_rtsp_port);
 
     parse_bool(&ini, "osd", "enable", &app_config.osd_enable);
     if (app_config.osd_enable) {

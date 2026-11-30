@@ -93,6 +93,10 @@ struct AppConfig {
     unsigned int mp4_profile;
     unsigned int mp4_bitrate;
 
+    // [sub] second, smaller H.264 stream on its own RTSP port
+    bool sub_enable;
+    unsigned int sub_width, sub_height, sub_gop, sub_bitrate, sub_rtsp_port;
+
     // [jpeg]
     bool jpeg_enable;
     unsigned int jpeg_width;
