@@ -334,6 +334,7 @@ void request_idr(void) {
     }
     if (index != -1) switch (plat) {
 #if defined(__ARM_PCS_VFP)
+        case HAL_PLATFORM_I3:  i3_video_request_idr(index); break;
         case HAL_PLATFORM_I6:  i6_video_request_idr(index); break;
         case HAL_PLATFORM_I6C: i6c_video_request_idr(index); break;
         case HAL_PLATFORM_M6:  m6_video_request_idr(index); break;
@@ -362,6 +363,7 @@ void set_grayscale(bool active) {
     pthread_mutex_lock(&chnMtx);
     switch (plat) {
 #if defined(__ARM_PCS_VFP)
+        case HAL_PLATFORM_I3:  i3_channel_grayscale(active); break;
         case HAL_PLATFORM_I6:  i6_channel_grayscale(active); break;
         case HAL_PLATFORM_I6C: i6c_channel_grayscale(active); break;
         case HAL_PLATFORM_M6:  m6_channel_grayscale(active); break;
@@ -401,6 +403,7 @@ int take_next_free_channel(bool mainLoop) {
 int create_channel(char index, short width, short height, char framerate, char jpeg) {
     switch (plat) {
 #if defined(__ARM_PCS_VFP)
+        case HAL_PLATFORM_I3:  return i3_channel_create(index, width, height, jpeg);
         case HAL_PLATFORM_I6:  return i6_channel_create(index, width, height, jpeg);
         case HAL_PLATFORM_I6C: return i6c_channel_create(index, width, height, jpeg);
         case HAL_PLATFORM_M6:  return m6_channel_create(index, width, height, jpeg);
@@ -434,6 +437,7 @@ int create_channel(char index, short width, short height, char framerate, char j
 int bind_channel(char index, char framerate, char jpeg) {
     switch (plat) {
 #if defined(__ARM_PCS_VFP)
+        case HAL_PLATFORM_I3:  return i3_channel_bind(index, framerate);
         case HAL_PLATFORM_I6:  return i6_channel_bind(index, framerate);
         case HAL_PLATFORM_I6C: return i6c_channel_bind(index, framerate);
         case HAL_PLATFORM_M6:  return m6_channel_bind(index, framerate);
@@ -460,6 +464,7 @@ int bind_channel(char index, char framerate, char jpeg) {
 int unbind_channel(char index, char jpeg) {
     switch (plat) {
 #if defined(__ARM_PCS_VFP)
+        case HAL_PLATFORM_I3:  return i3_channel_unbind(index);
         case HAL_PLATFORM_I6:  return i6_channel_unbind(index);
         case HAL_PLATFORM_I6C: return i6c_channel_unbind(index);
         case HAL_PLATFORM_M6:  return m6_channel_unbind(index);
@@ -486,6 +491,7 @@ int unbind_channel(char index, char jpeg) {
 int media_video_disable(char index, char jpeg) {
     switch (plat) {
 #if defined(__ARM_PCS_VFP)
+        case HAL_PLATFORM_I3:  return i3_video_destroy(index);
         case HAL_PLATFORM_I6:  return i6_video_destroy(index);
         case HAL_PLATFORM_I6C: return i6c_video_destroy(index);
         case HAL_PLATFORM_M6:  return m6_video_destroy(index);
@@ -522,6 +528,7 @@ void media_audio_disable(void) {
 
     switch (plat) {
 #if defined(__ARM_PCS_VFP)
+        case HAL_PLATFORM_I3:  i3_audio_deinit(); break;
         case HAL_PLATFORM_I6:  i6_audio_deinit(); break;
         case HAL_PLATFORM_I6C: i6c_audio_deinit(); break;
         case HAL_PLATFORM_M6:  m6_audio_deinit(); break;
@@ -555,6 +562,7 @@ int media_audio_enable(void) {
 
     switch (plat) {
 #if defined(__ARM_PCS_VFP)
+        case HAL_PLATFORM_I3:  ret = i3_audio_init(app_config.audio_srate, app_config.audio_gain); break;
         case HAL_PLATFORM_I6:  ret = i6_audio_init(app_config.audio_srate, app_config.audio_gain); break;
         case HAL_PLATFORM_I6C: ret = i6c_audio_init(app_config.audio_srate, app_config.audio_gain); break;
         case HAL_PLATFORM_M6:  ret = m6_audio_init(app_config.audio_srate, app_config.audio_gain); break;
@@ -680,6 +688,7 @@ int media_mjpeg_enable(void) {
 
     {
         hal_vidconfig config;
+        memset(&config, 0, sizeof(config));
         config.width = app_config.mjpeg_width;
         config.height = app_config.mjpeg_height;
         config.codec = HAL_VIDCODEC_MJPG;
@@ -691,6 +700,7 @@ int media_mjpeg_enable(void) {
 
         switch (plat) {
 #if defined(__ARM_PCS_VFP)
+            case HAL_PLATFORM_I3:  ret = i3_video_create(index, &config); break;
             case HAL_PLATFORM_I6:  ret = i6_video_create(index, &config); break;
             case HAL_PLATFORM_I6C: ret = i6c_video_create(index, &config); break;
             case HAL_PLATFORM_M6:  ret = m6_video_create(index, &config); break;
@@ -771,6 +781,7 @@ int media_mp4_enable(void) {
 
     {
         hal_vidconfig config;
+        memset(&config, 0, sizeof(config));
         config.width = app_config.mp4_width;
         config.height = app_config.mp4_height;
         config.codec = app_config.mp4_codecH265 ?
@@ -784,6 +795,7 @@ int media_mp4_enable(void) {
 
         switch (plat) {
 #if defined(__ARM_PCS_VFP)
+            case HAL_PLATFORM_I3:  ret = i3_video_create(index, &config); break;
             case HAL_PLATFORM_I6:  ret = i6_video_create(index, &config); break;
             case HAL_PLATFORM_I6C: ret = i6c_video_create(index, &config); break;
             case HAL_PLATFORM_M6:  ret = m6_video_create(index, &config); break;
@@ -865,6 +877,10 @@ int sdk_start(void) {
 
     switch (plat) {
 #if defined(__ARM_PCS_VFP)
+        case HAL_PLATFORM_I3:
+            i3_aud_cb = save_audio_stream;
+            i3_vid_cb = save_video_stream;
+            break;
         case HAL_PLATFORM_I6:
             i6_aud_cb = save_audio_stream;
             i6_vid_cb = save_video_stream;
@@ -970,6 +986,8 @@ int sdk_start(void) {
 
     switch (plat) {
 #if defined(__ARM_PCS_VFP)
+        case HAL_PLATFORM_I3:  ret = i3_pipeline_create(0, width,
+            height, app_config.mirror, app_config.flip, framerate); break;
         case HAL_PLATFORM_I6:  ret = i6_pipeline_create(0, width,
             height, app_config.mirror, app_config.flip, framerate); break;
         case HAL_PLATFORM_I6C: ret = i6c_pipeline_create(0, width,
@@ -1083,6 +1101,7 @@ int sdk_stop(void) {
 
     switch (plat) {
 #if defined(__ARM_PCS_VFP)
+        case HAL_PLATFORM_I3:  i3_video_destroy_all(); break;
         case HAL_PLATFORM_I6:  i6_video_destroy_all(); break;
         case HAL_PLATFORM_I6C: i6c_video_destroy_all(); break;
         case HAL_PLATFORM_M6:  m6_video_destroy_all(); break;
@@ -1107,6 +1126,7 @@ int sdk_stop(void) {
 
     switch (plat) {
 #if defined(__ARM_PCS_VFP)
+        case HAL_PLATFORM_I3:  i3_pipeline_destroy(); break;
         case HAL_PLATFORM_I6:  i6_pipeline_destroy(); break;
         case HAL_PLATFORM_I6C: i6c_pipeline_destroy(); break;
         case HAL_PLATFORM_M6:  m6_pipeline_destroy(); break;
