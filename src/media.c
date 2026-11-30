@@ -176,7 +176,11 @@ void *aenc_thread(void) {
         pthread_mutex_lock(&aencMtx);
         if (mp3Buf.offset >= mp3FrmSize) {
             send_mp3_to_client(mp3Buf.buf, mp3FrmSize);
-            if (!opusEnc) {
+            /* Only the video path empties the MP4 audio buffer, and only while
+             * an MP4 client or the recorder is there. Fed without one (the
+             * MP3 encoder also runs for RTSP and RTMP), it grew for as long as
+             * the program ran. */
+            if (!opusEnc && (record_active() || any_http_mp4())) {
                 pthread_mutex_lock(&mp4Mtx);
                 mp4_ingest_audio(mp3Buf.buf, mp3FrmSize);
                 pthread_mutex_unlock(&mp4Mtx);
@@ -677,6 +681,11 @@ int media_audio_enable(void) {
         pcmSamp = shine_samples_per_pass(mp3Enc);
     }
 
+    /* Set before the threads start: both loop on audioOn and leave at once
+       if they see 0. Set afterwards, it raced with thread start-up, and
+       whenever a new thread ran first, audio stopped right after it started. */
+    audioOn = 1;
+
     {
         pthread_attr_t thread_attr;
         pthread_attr_init(&thread_attr);
@@ -686,8 +695,11 @@ int media_audio_enable(void) {
         if (pthread_attr_setstacksize(&thread_attr, new_stacksize))
             HAL_DANGER("media", "Can't set stack size %zu\n", new_stacksize);
         if (pthread_create(
-                        &audPid, &thread_attr, (void *(*)(void *))aud_thread, NULL))
+                        &audPid, &thread_attr, (void *(*)(void *))aud_thread, NULL)) {
+            audioOn = 0;
+            pthread_attr_destroy(&thread_attr);
             HAL_ERROR("media", "Starting the audio capture thread failed!\n");
+        }
         if (pthread_attr_setstacksize(&thread_attr, stacksize))
             HAL_DANGER("media", "Can't set stack size %zu\n", stacksize);
         pthread_attr_destroy(&thread_attr);
@@ -702,14 +714,18 @@ int media_audio_enable(void) {
         if (pthread_attr_setstacksize(&thread_attr, new_stacksize))
             HAL_DANGER("media", "Can't set stack size %zu\n", new_stacksize);
         if (pthread_create(
-                        &aencPid, &thread_attr, (void *(*)(void *))aenc_thread, NULL))
+                        &aencPid, &thread_attr, (void *(*)(void *))aenc_thread, NULL)) {
+            /* Stop the capture thread again, so audioOn and the threads agree
+               (media_audio_disable() joins both threads when audioOn is set). */
+            audioOn = 0;
+            pthread_join(audPid, NULL);
+            pthread_attr_destroy(&thread_attr);
             HAL_ERROR("media", "Starting the audio encoding thread failed!\n");
+        }
         if (pthread_attr_setstacksize(&thread_attr, stacksize))
             HAL_DANGER("media", "Can't set stack size %zu\n", stacksize);
         pthread_attr_destroy(&thread_attr);
     }
-
-    audioOn = 1;
 
     return ret;
 }

@@ -78,5 +78,6 @@ char region_anchor_parse(const char *name);
 void region_anchor_place(char id, unsigned short width, unsigned short height, hal_rect *rect);
 
 void region_defaults(osd *o, int id);
+void region_fill_formatted(char *str);
 int region_start();
 void region_stop();

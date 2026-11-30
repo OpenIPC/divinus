@@ -38,6 +38,11 @@ struct __transfer_set_t {
 
 static unsigned int __frame_ts_video, __frame_ts_audio;
 
+/* How long one flush may take, in ms. This runs on the encoder's path with the
+   client's write lock held, so a client that stopped reading must not hold it
+   longer than this. */
+#define __TCP_FLUSH_DEADLINE_MS 1000
+
 static inline void __wait_out(int fd)
 {
     struct pollfd p = { .fd = fd, .events = POLLOUT };
@@ -46,12 +51,21 @@ static inline void __wait_out(int fd)
 
 static int __tcp_flush(struct connection_item_t *con)
 {
-    unsigned int sent = 0;
+    unsigned int sent = 0, start = millis();
     while (sent < con->tx_len) {
         int r = send(con->client_fd, con->tx_buf + sent, con->tx_len - sent, 0);
+        int stalled = r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
         if (r > 0) sent += r;
-        else if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) { __wait_out(con->client_fd); }
-        else { con->tx_len = 0; return FAILURE; }
+        if ((r > 0 || stalled) && millis() - start < __TCP_FLUSH_DEADLINE_MS) {
+            if (stalled) __wait_out(con->client_fd);
+        } else {
+            /* Hand it to the RTSP thread, which sees EOF and tears the
+               connection down the usual way, rather than freeing it here. */
+            if (r >= 0 || stalled)
+                shutdown(con->client_fd, SHUT_RDWR);
+            con->tx_len = 0;
+            return FAILURE;
+        }
     }
     con->tx_len = 0;
     return SUCCESS;

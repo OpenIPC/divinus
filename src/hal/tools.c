@@ -35,9 +35,10 @@ int base64_decode(char *decoded, const char *string, int maxLen) {
         }
     }
 
-    if (buflen > 0 && i + buflen <= maxLen) {
-        memcpy(decoded + i, buf, buflen);
-        i += buflen;
+    /* The last slot only holds the leftover bits, not a whole byte */
+    if (buflen > 1 && i + buflen - 1 <= maxLen) {
+        memcpy(decoded + i, buf, buflen - 1);
+        i += buflen - 1;
     }
 
     return i;
@@ -159,37 +160,6 @@ int escape_json(char *dst, const char *src, size_t maxlen)
 
     dst[o] = 0;
     return o;
-}
-
-
-int escape_url(char *dst, const char *src, size_t maxlen) {
-    static const char hex[] = "0123456789ABCDEF";
-    int len = 0;
-
-    if (!dst || !src || !maxlen)
-        return 0;
-
-    while (*src && len < maxlen - 1) {
-        unsigned char c = *src;
-
-        if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
-            *dst++ = c;
-            len++;
-        } else {
-            if (len + 3 > maxlen - 1)
-                break;
-
-            *dst++ = '%';
-            *dst++ = hex[c >> 4];
-            *dst++ = hex[c & 0xF];
-            len += 3;
-        }
-
-        src++;
-    }
-
-    *dst = '\0';
-    return len;
 }
 
 
@@ -526,21 +496,36 @@ char *split(char **input, char *sep) {
     return (curr);
 }
 
+/* Decodes a query value in place. A decoded control character (below 0x20,
+   or 0x7f) is dropped: every value this feeds is a setting, and the settings
+   are saved to divinus.yaml a line each, so a %0A in one was a line -- a whole
+   section -- of the caller's choosing in the saved configuration. A % not
+   followed by two hex digits is kept as it is. A '+' becomes a space only
+   once a '%' has been seen, as it always has here: the web UI never sends a
+   literal '+', and hand-written URLs have relied on it staying one. (The
+   decoder this replaces read *++src twice in one expression, which is
+   undefined behaviour.) */
 void unescape_uri(char *uri) {
     char *src = uri;
     char *dst = uri;
+    int escaped = 0;
 
-    while (*src && !alt_isspace((int)(*src)) && (*src != '%'))
+    while (*src && !alt_isspace((int)(*src))) {
+        unsigned char c = (unsigned char)*src;
+        if (c == '%')
+            escaped = 1;
+        if (c == '+' && escaped)
+            c = ' ';
+        else if (c == '%') {
+            int hi = hex_to_int(src[1]), lo = hi < 0 ? -1 : hex_to_int(src[2]);
+            if (hi >= 0 && lo >= 0) {
+                c = (unsigned char)(hi * 16 + lo);
+                src += 2;
+            }
+        }
         src++;
-
-    dst = src;
-    while (*src && !alt_isspace((int)(*src)))
-    {
-        *dst++ = (*src == '+') ? ' ' :
-                 ((*src == '%') && src[1] && src[2]) ?
-                 ((*++src & 0x0F) + 9 * (*src > '9')) * 16 + ((*++src & 0x0F) + 9 * (*src > '9')) :
-                 *src;
-        src++;
+        if (c < 0x20 || c == 0x7f) continue;
+        *dst++ = (char)c;
     }
     *dst = '\0';
 }

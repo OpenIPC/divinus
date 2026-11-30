@@ -230,6 +230,15 @@ char any_http_audio(void) {
     return any;
 }
 
+char any_http_mp4(void) {
+    char any = 0;
+    pthread_mutex_lock(&client_fds_mutex);
+    for (unsigned int i = 0; i < HTTP_MAX_CLIENTS; ++i)
+        if (client_fds[i].sockFd >= 0 && client_fds[i].type == STREAM_MP4) { any = 1; break; }
+    pthread_mutex_unlock(&client_fds_mutex);
+    return any;
+}
+
 void send_mp4_to_client(char index, hal_vidstream *stream, char isH265) {
     char anyClient = 0;
     pthread_mutex_lock(&client_fds_mutex);
@@ -268,7 +277,8 @@ void send_mp4_to_client(char index, hal_vidstream *stream, char isH265) {
                 gotSlice = 1;
             }
         }
-        /* A pack without a slice leaves no new fragment to hand out */
+        /* A pack that carries only parameter sets makes no new fragment;
+         * sending then would repeat the previous frame and its audio. */
         if (!gotSlice) continue;
         if (recording) record_fragment(isKey);
         if (!anyClient) continue;
@@ -774,6 +784,8 @@ grant_access:
         return;
     }
 
+    /* Entries from the previous request still point into its freed buffer */
+    memset(http_headers, 0, sizeof(http_headers));
     http_header_t *h = http_headers;
     while (h < http_headers + 16) {
         char *k, *v, *e;
@@ -794,6 +806,39 @@ grant_access:
     }
 
     req->payload = req->input + req->header_len;
+}
+
+/* Does Origin, or failing that Referer, name a host other than the one this
+   request was sent to? "null" -- a sandboxed frame, a file: page -- has no
+   "://" and counts as another host. */
+static bool names_another_host(const char *from, const char *host) {
+    const char *p = strstr(from, "://");
+    if (!p) return true;
+    p += 3;
+    size_t n = strcspn(p, "/?#");
+    return !host || strlen(host) != n || strncasecmp(p, host, n);
+}
+
+/* Was this request made by another site's page? Every setting and command is
+   a GET with parameters (/api/...?key=value, /api/cmd?save, /exit), which a
+   page anywhere can send with an <img> or a link, and a browser attaches the
+   Basic credentials it holds to it -- so a page on the internet could
+   reconfigure a camera on its visitor's LAN, or point its stream elsewhere.
+   Fetch Metadata says where the request came from when the browser sends it;
+   Origin or Referer when it does not. Clients that send none of these (curl,
+   scripts, an NVR) are unaffected. */
+static bool cross_site_request(void) {
+    const char *site = request_header("Sec-Fetch-Site");
+    /* same-origin and none (typed, bookmarked) are settled here. same-site is
+       not: another port on the camera's own address is the same site, so it
+       still has to name this host below. */
+    if (site && (!strcmp(site, "same-origin") || !strcmp(site, "none")))
+        return false;
+    if (site && strcmp(site, "same-site"))
+        return true;
+    const char *from = request_header("Origin");
+    if (!from) from = request_header("Referer");
+    return from && names_another_host(from, request_header("Host"));
 }
 
 void respond_request(http_request_t *req) {
@@ -818,7 +863,11 @@ void respond_request(http_request_t *req) {
 
         char *action = onvif_extract_soap_action(req->payload);
         HAL_INFO("onvif", "%sAction: %s%s\n",
-            HAL_COLOR("\x1b[32m"), action, HAL_COLOR("\x1b[0m"));
+            HAL_COLOR("\x1b[32m"), action ? action : "(none)", HAL_COLOR("\x1b[0m"));
+        if (!action) {
+            send_http_error(req->clntFd, 400);
+            return;
+        }
         respLen = sizeof(response);
 
         if (app_config.onvif_enable_auth && !onvif_is_preauth_action(action) &&
@@ -910,6 +959,15 @@ void respond_request(http_request_t *req) {
                 return;
             }
         }
+    }
+
+    /* Any /api/ request that can change something: parameters in the query,
+       or a body (/api/osd/N takes an image as a multipart POST with none). */
+    if ((EQUALS(req->uri, "/exit") ||
+        (STARTS_WITH(req->uri, "/api/") &&
+         (req->query || !EQUALS(req->method, "GET")))) && cross_site_request()) {
+        send_http_error(req->clntFd, 403);
+        return;
     }
 
     if (EQUALS(req->uri, "/exit")) {
@@ -1943,7 +2001,9 @@ void respond_request(http_request_t *req) {
                 char *key = split(&value, "=");
                 if (!key || !*key || !value || !*value) continue;
                 if (EQUALS(key, "fmt")) {
-                    strncpy(timefmt, value, 32);
+                    /* Terminated, and within the buffer: strncpy at 32 left a
+                       longer format unterminated over what was there before. */
+                    snprintf(timefmt, sizeof(timefmt), "%.32s", value);
                 } else if (EQUALS(key, "tz")) {
                     /* POSIX TZ rule, e.g. CST6CDT,M3.2.0,M11.1.0. Kept where the
                      * rest of the system reads it, and applied right away. */

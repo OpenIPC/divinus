@@ -97,7 +97,8 @@ void *onvif_thread(void) {
         } else if (!ret) continue;
 
         clntsz = sizeof(clntaddr);
-        if ((reqLen = recvfrom(servfd, request, sizeof(request), 0, (struct sockaddr *)&clntaddr, &clntsz)) < 0)
+        /* Keep one byte for the terminating zero */
+        if ((reqLen = recvfrom(servfd, request, sizeof(request) - 1, 0, (struct sockaddr *)&clntaddr, &clntsz)) < 0)
             continue;
 
         request[reqLen] = '\0';
@@ -108,7 +109,7 @@ void *onvif_thread(void) {
         if (!CONTAINS(request, "http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe"))
             continue;
 
-        char device_name[64], device_uuid[64], device_url[128], msgid[100];
+        char device_name[64], device_uuid[64], device_url[128], msgid[100] = "";
         {
             char uuid[37];
             uuid_generate(uuid);
@@ -160,14 +161,20 @@ char* onvif_extract_soap_action(const char* soap_data) {
     if (*body_start != '<') return NULL;
     body_start++;
 
-    char *action_end = strchr(body_start, ' ');
-    if (!action_end) action_end = strchr(body_start, '>');
-    if (!action_end) return NULL;
+    /* The name ends at a space, a '>' or a '/', and may carry a namespace
+       prefix ("tds:GetCapabilities"), which is not part of the action */
+    char *action_end = action_start = body_start;
+    while (*action_end && !isspace((unsigned char)*action_end) &&
+        *action_end != '>' && *action_end != '/') {
+        if (*action_end == ':') action_start = action_end + 1;
+        action_end++;
+    }
 
-    int action_len = action_end - body_start;
+    int action_len = action_end - action_start;
+    if (action_len <= 0) return NULL;
     if (action_len >= sizeof(action)) action_len = sizeof(action) - 1;
 
-    strncpy(action, body_start, action_len);
+    strncpy(action, action_start, action_len);
     action[action_len] = '\0';
 
     return action;
@@ -184,52 +191,78 @@ bool onvif_is_preauth_action(const char *action) {
     return false;
 }
 
-bool onvif_validate_soap_auth(const char *soap_data) {
-    const char *created_tag = "Created", *digest_tag = "PasswordDigest", *nonce_tag = "<Nonce",
-        *pass_tag = "<Password", *type_attr = "Type=\"", *user_tag = "<Username>";
-    char *pos, *end, *start;
-    char digest = 0, created[64], nonce[64], pass[64], user[64];
+/* Copies the text of the first element with the given name, whatever its
+   namespace prefix is (<Username> or <wsse:Username>), and optionally the
+   attributes of its opening tag. Fails if the element is missing or if the
+   text or the attributes do not fit. */
+static bool onvif_xml_value(const char *xml, const char *name,
+    char *value, size_t valueSize, char *attrs, size_t attrsSize) {
+    size_t nameLen = strlen(name);
+    const char *tag = xml;
 
-    if (!(start = strstr(soap_data, user_tag)) ||
-        !(start += strlen(user_tag))) return false;
-    if (!(end = strstr(start, "</Username>"))) return false;
-    memcpy(user, start, end - start);
-    user[end - start] = '\0';
+    while ((tag = strchr(tag, '<'))) {
+        const char *local = ++tag, *end = tag;
+        while (*end && *end != '>' && *end != '/' && !isspace((unsigned char)*end)) {
+            if (*end == ':') local = end + 1;
+            end++;
+        }
+        if (*tag == '/' || (size_t)(end - local) != nameLen || strncmp(local, name, nameLen))
+            continue;
+
+        const char *open = strchr(end, '>');
+        if (!open || open[-1] == '/') return false;
+        const char *text = open + 1, *close = strchr(text, '<');
+        if (!close) return false;
+        if (close[1] != '/') continue;
+
+        if (attrs) {
+            size_t attrsLen = open - end;
+            if (attrsLen >= attrsSize) return false;
+            memcpy(attrs, end, attrsLen);
+            attrs[attrsLen] = '\0';
+        }
+
+        while (text < close && isspace((unsigned char)*text)) text++;
+        while (close > text && isspace((unsigned char)close[-1])) close--;
+        size_t len = close - text;
+        if (len >= valueSize) return false;
+        memcpy(value, text, len);
+        value[len] = '\0';
+        return true;
+    }
+    return false;
+}
+
+bool onvif_validate_soap_auth(const char *soap_data) {
+    char created[64], nonce[64], pass[64], pass_attrs[256], user[64];
+
+    if (!onvif_xml_value(soap_data, "Username", user, sizeof(user), NULL, 0))
+        return false;
 
     if (!EQUALS(user, app_config.onvif_auth_user)) {
         HAL_WARNING("onvif", "Invalid username: %s\n", user);
         return false;
     }
 
-    if (!(start = strstr(soap_data, pass_tag)) ||
-        !(start += strlen(pass_tag))) return false;
-    if ((pos = strstr(start, type_attr)) < (start = strchr(start, '>')) &&
-        (pos += strlen(type_attr)) && strstr(pos, digest_tag)) digest = 1;
-    if (!(end = strstr(start, "</Password>"))) return false;
-    memcpy(pass, ++start, end - start);
-    pass[end - start] = '\0';
+    if (!onvif_xml_value(soap_data, "Password", pass, sizeof(pass),
+            pass_attrs, sizeof(pass_attrs)))
+        return false;
 
-    if (digest) {
+    if (CONTAINS(pass_attrs, "PasswordDigest")) {
         char digest_comp[SHA1_DIGEST_SIZE] = {0}, nonce_dec[64], pass_dec[64];
         sha1_context ctx;
 
-        if (!(start = strstr(soap_data, nonce_tag)) ||
-            !(start = strchr(start, '>'))) return false;
-        if (!(end = strstr(++start, "</Nonce>"))) return false;
-        memcpy(nonce, start, end - start);
-        nonce[end - start] = '\0';
+        if (!onvif_xml_value(soap_data, "Nonce", nonce, sizeof(nonce), NULL, 0))
+            return false;
 
-        if (!(start = strstr(soap_data, created_tag)) ||
-            !(start = strchr(start, '>'))) return false;
-        if (!(end = strstr(++start, "</Created>"))) return false;
-        memcpy(created, start, end - start);
-        created[end - start] = '\0';
+        if (!onvif_xml_value(soap_data, "Created", created, sizeof(created), NULL, 0))
+            return false;
 
         int nonce_len = base64_decode(nonce_dec, nonce, sizeof(nonce_dec));
         if (nonce_len < 0) return false;
 
         sha1_init(&ctx);
-        sha1_update(&ctx, (unsigned char *)nonce_dec, nonce_len - 1);
+        sha1_update(&ctx, (unsigned char *)nonce_dec, nonce_len);
         sha1_update(&ctx, (unsigned char *)created, strlen(created));
         sha1_update(&ctx, (unsigned char *)app_config.onvif_auth_pass, strlen(app_config.onvif_auth_pass));
         sha1_final(digest_comp, &ctx);
@@ -334,16 +367,13 @@ void onvif_respond_snapshot(char *response, int *respLen) {
     char address[INET_ADDRSTRLEN];
     network_address(address);
 
-    if (app_config.web_enable_auth && 
-        *app_config.web_auth_user && *app_config.web_auth_pass) {
-        char user[96], pass[96];
-        escape_url(user, app_config.web_auth_user, sizeof(user));
-        escape_url(pass, app_config.web_auth_pass, sizeof(pass));
-        snprintf(snapshot_url, sizeof(snapshot_url), "http://%s:%s@%s:%d/image.jpg",
-            user, pass, address, app_config.web_port);
-    } else
-        snprintf(snapshot_url, sizeof(snapshot_url), "http://%s:%d/image.jpg",
-            address, app_config.web_port);
+    /* Never with credentials in it. /onvif answers before the web UI's own
+       auth check, and ONVIF auth is a separate setting that defaults off, so
+       the web admin's user:password in this URI went to anyone who asked --
+       and unlocked the whole /api. A client authenticates to the URI it is
+       given, as it does for every other camera. */
+    snprintf(snapshot_url, sizeof(snapshot_url), "http://%s:%d/image.jpg",
+        address, app_config.web_port);
 
     int maxLen = *respLen;
     int headerLen = strlen(onvifgood);
@@ -362,16 +392,9 @@ void onvif_respond_stream(char *response, int *respLen) {
     char address[INET_ADDRSTRLEN];
     network_address(address);
 
-    if (app_config.rtsp_enable_auth && 
-        *app_config.rtsp_auth_user && *app_config.rtsp_auth_pass) {
-        char user[96], pass[96];
-        escape_url(user, app_config.rtsp_auth_user, sizeof(user));
-        escape_url(pass, app_config.rtsp_auth_pass, sizeof(pass));
-        snprintf(stream_url, sizeof(stream_url), "rtsp://%s:%s@%s:%d/",
-            user, pass, address, app_config.rtsp_port);
-    } else
-        snprintf(stream_url, sizeof(stream_url), "rtsp://%s:%d/",
-            address, app_config.rtsp_port);
+    /* Without the RTSP credentials, for the same reason as the snapshot URI. */
+    snprintf(stream_url, sizeof(stream_url), "rtsp://%s:%d/",
+        address, app_config.rtsp_port);
 
     int maxLen = *respLen;
     int headerLen = strlen(onvifgood);
