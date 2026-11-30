@@ -244,17 +244,16 @@ void send_mp4_to_client(char index, hal_vidstream *stream, char isH265) {
     for (unsigned int i = 0; i < HTTP_MAX_CLIENTS; ++i)
         if (client_fds[i].sockFd >= 0 && client_fds[i].type == STREAM_MP4) { anyClient = 1; break; }
     pthread_mutex_unlock(&client_fds_mutex);
+    char recording = record_active();
 
     for (unsigned int i = 0; i < stream->count; ++i) {
         hal_vidpack *pack = &stream->pack[i];
         unsigned char *pack_data = pack->data + pack->offset;
+        char gotSlice = 0, isKey = 0;
 
         if (plat == HAL_PLATFORM_AK)
             mp4_set_timestamp(pack->timestamp);
 
-        /* A pack that carries only parameter sets makes no new fragment;
-         * sending then would repeat the previous frame and its audio. */
-        char gotSlice = 0;
         for (char j = 0; j < pack->naluCnt; j++) {
             /* nalu[].offset points at the start code, which is 3 or 4
              * bytes depending on the encoder; the muxer wants the payload. */
@@ -267,17 +266,21 @@ void send_mp4_to_client(char index, hal_vidstream *stream, char isH265) {
                 mp4_set_pps(pack_data + pack->nalu[j].offset + scLen, pack->nalu[j].length - scLen, isH265);
             else if (pack->nalu[j].type == NalUnitType_VPS_HEVC && pack->nalu[j].length <= UINT16_MAX)
                 mp4_set_vps(pack_data + pack->nalu[j].offset + scLen, pack->nalu[j].length - scLen);
-            else if (!anyClient)
+            else if (!anyClient && !recording)
                 continue;
             else if (pack->nalu[j].type == NalUnitType_CodedSliceIdr || pack->nalu[j].type == NalUnitType_CodedSliceAux) {
                 mp4_set_slice(pack_data + pack->nalu[j].offset + scLen, pack->nalu[j].length - scLen, 1);
-                gotSlice = 1;
+                gotSlice = isKey = 1;
             } else if (pack->nalu[j].type == NalUnitType_CodedSliceNonIdr) {
                 mp4_set_slice(pack_data + pack->nalu[j].offset + scLen, pack->nalu[j].length - scLen, 0);
                 gotSlice = 1;
             }
         }
-        if (!anyClient || !gotSlice) continue;
+        /* A pack that carries only parameter sets makes no new fragment;
+         * sending then would repeat the previous frame and its audio. */
+        if (!gotSlice) continue;
+        if (recording) record_fragment(isKey);
+        if (!anyClient) continue;
 
         static enum BufError err;
         char len_buf[50];
@@ -531,6 +534,206 @@ char *request_header(const char *name) {
 }
 
 http_header_t *request_headers(void) { return http_headers; }
+
+/* Recorded clips are sent from their own thread: the server loop handles one
+ * request at a time and a download would freeze everything else. */
+#define CLIP_MAX_SENDERS 3
+typedef struct {
+    int fd;
+    char path[RECORD_PATH_MAX];
+    char name[128];
+    long long first, last;
+    bool hasRange, download;
+} clip_job_t;
+
+static int clip_senders;
+static pthread_mutex_t clip_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static void *send_clip_thread(void *arg) {
+    clip_job_t *job = arg;
+    char *buf = malloc(32768), header[512];
+    /* Only regular files in the recording directory, not what a link points at */
+    int clipFd = open(job->path, O_RDONLY | O_NOFOLLOW);
+    FILE *file = clipFd >= 0 ? fdopen(clipFd, "rb") : NULL;
+    struct stat st;
+
+    if (clipFd >= 0 && !file) close(clipFd);
+
+    if (!buf || !file || fstat(fileno(file), &st) || !S_ISREG(st.st_mode)) {
+        send_http_error(job->fd, 404);
+        goto done;
+    }
+
+    long long size = st.st_size, first = 0, last = size - 1;
+    if (job->hasRange) {
+        if (job->first < 0) {
+            /* "bytes=-N": the last N bytes */
+            first = size + job->first < 0 ? 0 : size + job->first;
+        } else {
+            first = job->first;
+            if (job->last >= 0 && job->last < last) last = job->last;
+        }
+        if (first > last || first >= size) {
+            int len = sprintf(header, "HTTP/1.1 416 Range Not Satisfiable\r\n"
+                "Content-Range: bytes */%lld\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", size);
+            send_to_fd(job->fd, header, len);
+            close_socket_fd(job->fd);
+            goto done;
+        }
+    }
+
+    int len = sprintf(header, "HTTP/1.1 %s\r\n"
+        "Content-Type: video/mp4\r\n"
+        "Accept-Ranges: bytes\r\n"
+        "Content-Length: %lld\r\n", job->hasRange ? "206 Partial Content" : "200 OK", last - first + 1);
+    if (job->hasRange)
+        len += sprintf(header + len, "Content-Range: bytes %lld-%lld/%lld\r\n", first, last, size);
+    if (job->download)
+        len += sprintf(header + len, "Content-Disposition: attachment; filename=\"%s\"\r\n", job->name);
+    len += sprintf(header + len, "Connection: close\r\n\r\n");
+
+    if (send(job->fd, header, len, MSG_NOSIGNAL) == len && !fseeko(file, first, SEEK_SET)) {
+        long long left = last - first + 1;
+        while (left > 0 && keepRunning) {
+            size_t got = fread(buf, 1, left > 32768 ? 32768 : (size_t)left, file);
+            if (!got) break;
+            size_t sent = 0;
+            while (sent < got) {
+                ssize_t n = send(job->fd, buf + sent, got - sent, MSG_NOSIGNAL);
+                if (n <= 0) goto closing;
+                sent += n;
+            }
+            left -= got;
+        }
+    }
+closing:
+    close_socket_fd(job->fd);
+done:
+    if (file) fclose(file);
+    free(buf);
+    free(job);
+    pthread_mutex_lock(&clip_mutex);
+    clip_senders--;
+    pthread_mutex_unlock(&clip_mutex);
+    return NULL;
+}
+
+static int clip_name_cmp(const void *a, const void *b) {
+    /* Names carry the start time: descending order puts the newest first */
+    return strcmp(*(char *const *)b, *(char *const *)a);
+}
+
+/* Lists the recorded clips as JSON, newest first. */
+static void send_clip_list(int fd) {
+    char **names = NULL, *out;
+    size_t count = 0, cap = 0, len;
+    struct dirent *ent;
+    DIR *dir = opendir(app_config.record_path);
+
+    while (dir && (ent = readdir(dir))) {
+        size_t n = strlen(ent->d_name);
+        if (n < 5 || n > 120 || strcmp(ent->d_name + n - 4, ".mp4")) continue;
+        /* Names go into JSON as they are: skip any that would need escaping */
+        bool plain = true;
+        for (const char *c = ent->d_name; *c && plain; c++)
+            plain = (unsigned char)*c >= 0x20 && *c != '"' && *c != '\\';
+        if (!plain) continue;
+        if (count == cap) {
+            char **grown = realloc(names, (cap = cap ? cap * 2 : 64) * sizeof(*names));
+            if (!grown) break;
+            names = grown;
+        }
+        if (!(names[count] = strdup(ent->d_name))) break;
+        count++;
+    }
+    if (dir) closedir(dir);
+    if (count) qsort(names, count, sizeof(*names), clip_name_cmp);
+
+    if (!(out = malloc(256 + count * 176))) {
+        send_http_error(fd, 500);
+        goto cleanup;
+    }
+    len = sprintf(out, "HTTP/1.1 200 OK\r\n"
+        "Content-Type: application/json;charset=UTF-8\r\n"
+        "Connection: close\r\n\r\n{\"recording\":%s,\"files\":[", record_active() ? "true" : "false");
+    for (size_t i = 0; i < count; i++) {
+        char path[RECORD_PATH_MAX];
+        struct stat st;
+        snprintf(path, sizeof(path), "%s/%s", app_config.record_path, names[i]);
+        if (lstat(path, &st) || !S_ISREG(st.st_mode)) continue;
+        len += sprintf(out + len, "%s{\"name\":\"%s\",\"size\":%lld}",
+            out[len - 1] == '[' ? "" : ",", names[i], (long long)st.st_size);
+    }
+    len += sprintf(out + len, "]}");
+    send_and_close(fd, out, len);
+    free(out);
+cleanup:
+    for (size_t i = 0; i < count; i++) free(names[i]);
+    free(names);
+}
+
+/* Hands a clip over to a sender thread; the socket then belongs to it. */
+static void send_clip(http_request_t *req, const char *name) {
+    clip_job_t *job;
+    pthread_attr_t attr;
+    pthread_t tid;
+    char *range = request_header("Range");
+    size_t n = strlen(name);
+
+    if (n < 5 || n >= sizeof(job->name) || strchr(name, '/') || strcmp(name + n - 4, ".mp4")) {
+        send_http_error(req->clntFd, 404);
+        return;
+    }
+
+    pthread_mutex_lock(&clip_mutex);
+    bool busy = clip_senders >= CLIP_MAX_SENDERS;
+    if (!busy) clip_senders++;
+    pthread_mutex_unlock(&clip_mutex);
+    if (busy || !(job = calloc(1, sizeof(*job)))) {
+        if (!busy) {
+            pthread_mutex_lock(&clip_mutex);
+            clip_senders--;
+            pthread_mutex_unlock(&clip_mutex);
+        }
+        send_http_error(req->clntFd, 500);
+        return;
+    }
+
+    job->fd = req->clntFd;
+    strcpy(job->name, name);
+    snprintf(job->path, sizeof(job->path), "%s/%s", app_config.record_path, name);
+    job->download = req->query && strstr(req->query, "download");
+    job->last = -1;
+    if (range && !strncmp(range, "bytes=", 6)) {
+        char *end;
+        range += 6;
+        if (*range == '-') {
+            job->first = -strtoll(range + 1, &end, 10);
+            job->hasRange = end != range + 1 && job->first < 0;
+        } else {
+            job->first = strtoll(range, &end, 10);
+            job->hasRange = end != range && *end == '-';
+            if (job->hasRange && end[1] >= '0' && end[1] <= '9') job->last = strtoll(end + 1, NULL, 10);
+        }
+    }
+
+    /* Long transfers over WiFi: a stalled client is dropped after 20 s */
+    struct timeval tv = { .tv_sec = 20, .tv_usec = 0 };
+    setsockopt(job->fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attr, 64 * 1024);
+    if (pthread_create(&tid, &attr, send_clip_thread, job)) {
+        pthread_mutex_lock(&clip_mutex);
+        clip_senders--;
+        pthread_mutex_unlock(&clip_mutex);
+        free(job);
+        send_http_error(req->clntFd, 500);
+    }
+    pthread_attr_destroy(&attr);
+}
+
 
 void parse_request(http_request_t *req) {
     struct sockaddr_in client_sock;
@@ -1536,15 +1739,33 @@ void respond_request(http_request_t *req) {
         return;
     }
 
+    if (EQUALS(req->uri, "/api/recordings")) {
+        send_clip_list(req->clntFd);
+        return;
+    }
+
+    if (STARTS_WITH(req->uri, "/recordings/")) {
+        unescape_uri(req->uri);
+        if (strstr(req->uri, "..")) send_http_error(req->clntFd, 404);
+        else send_clip(req, req->uri + 12);
+        return;
+    }
+
     if (EQUALS(req->uri, "/api/record")) {
         if (req->query) {
             char *remain;
+            char wantStart = 0, wantStop = 0;
+            long duration = -1;
             while (req->query) {
                 char *value = split(&req->query, "&");
                 if (!value || !*value) continue;
                 unescape_uri(value);
                 char *key = split(&value, "=");
-                if (!key || !*key || !value || !*value) continue;
+                if (!key || !*key) continue;
+                /* "start" and "stop" come without a value */
+                if (EQUALS(key, "start")) { wantStart = 1; continue; }
+                if (EQUALS(key, "stop")) { wantStop = 1; continue; }
+                if (!value || !*value) continue;
                 if (EQUALS(key, "enable")) {
                     if (EQUALS_CASE(value, "true") || EQUALS(value, "1"))
                         app_config.record_enable = 1;
@@ -1562,29 +1783,47 @@ void respond_request(http_request_t *req) {
                 else if (EQUALS(key, "filename"))
                     strncpy(app_config.record_filename, value, sizeof(app_config.record_filename) - 1);
                 else if (EQUALS(key, "segment_duration")) {
-                    short result = strtol(value, &remain, 10);
-                    if (remain != value)
+                    long result = strtol(value, &remain, 10);
+                    if (remain != value && result >= 0)
                         app_config.record_segment_duration = result;
                 }
                 else if (EQUALS(key, "segment_size")) {
-                    short result = strtol(value, &remain, 10);
-                    if (remain != value)
+                    long result = strtol(value, &remain, 10);
+                    if (remain != value && result >= 0)
                         app_config.record_segment_size = result;
                 }
+                else if (EQUALS(key, "duration")) {
+                    long result = strtol(value, &remain, 10);
+                    if (remain != value && result >= 0 && result <= 86400) duration = result;
+                }
+                else if (EQUALS(key, "reserve")) {
+                    long result = strtol(value, &remain, 10);
+                    if (remain != value && result >= 0)
+                        app_config.record_reserve = result;
+                }
 
-                if (!app_config.record_enable) continue;
-                if (app_config.record_continuous) continue;
-                if (EQUALS(key, "start"))
-                    record_start();
-                else if (EQUALS(key, "stop"))
-                    record_stop();
+            }
+
+            /* Bring the recorder in line with the settings: continuous mode
+             * records whenever enabled, otherwise start/stop decide. An
+             * explicit stop also ends continuous mode, or it would restart. */
+            if (!app_config.record_enable || wantStop) {
+                if (wantStop) app_config.record_continuous = 0;
+                if (record_active()) record_stop();
+            } else if (app_config.record_continuous || wantStart) {
+                /* "start&duration=N" records for N seconds, repeating it
+                 * moves the end so an event source can keep it going;
+                 * a plain "start" records until "stop" */
+                if (record_start() && wantStart)
+                    record_stop_after(duration > 0 ? duration : 0);
             }
         }
-        char start_time[32] = "";
+        char start_time[32] = "", storage[64];
+        record_storage(storage, sizeof(storage));
         time_t startTime = record_start_time();
         if (startTime) {
             struct tm tm_buf, *tm_info = localtime_r(&startTime, &tm_buf);
-            strftime(start_time, sizeof(start_time), "%Y-%m-%dT%H:%M:%SZ", tm_info);
+            strftime(start_time, sizeof(start_time), "%Y-%m-%d %H:%M:%S", tm_info);
         }
 
         respLen = sprintf(response,
@@ -1593,10 +1832,13 @@ void respond_request(http_request_t *req) {
             "Connection: close\r\n"
             "\r\n"
             "{\"recording\":%s,\"start_time\":\"%s\",\"continuous\":%s,\"path\":\"%s\","
-            "\"filename\":\"%s\",\"segment_duration\":%d,\"segment_size\":%d}",
+            "\"filename\":\"%s\",\"segment_duration\":%d,\"segment_size\":%d,"
+            "\"enable\":%s,\"reserve\":%d,\"storage\":\"%s\",\"stop_in\":%u}",
                 record_active() ? "true" : "false", start_time, app_config.record_continuous ? "true" : "false",
                 app_config.record_path, app_config.record_filename,
-                app_config.record_segment_duration, app_config.record_segment_size);
+                app_config.record_segment_duration, app_config.record_segment_size,
+                app_config.record_enable ? "true" : "false", app_config.record_reserve, storage,
+                record_stop_in());
         send_and_close(req->clntFd, response, respLen);
         return;
     }
