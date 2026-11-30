@@ -57,6 +57,7 @@ int server_fd = -1;
 pthread_t server_thread_id;
 pthread_mutex_t client_fds_mutex;
 
+#include "sysauth.h"
 static bool is_local_address(const char *client_ip) {
     if (!client_ip) return false;
 
@@ -741,7 +742,10 @@ void respond_request(http_request_t *req) {
             strcpy(valid, "Basic ");
             base64_encode(valid + 6, cred, strlen(cred));
 
-            if (!auth || !EQUALS(auth, valid)) {
+            bool granted = EQUALS(app_config.web_auth_pass, "@system") ?
+                (auth && STARTS_WITH(auth, "Basic ") && sysauth_check_basic(auth + 6)) :
+                (auth && EQUALS(auth, valid));
+            if (!granted) {
                 respLen = sprintf(response,
                     "HTTP/1.1 401 Unauthorized\r\n"
                     "Content-Type: text/plain\r\n"
