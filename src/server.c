@@ -1489,6 +1489,8 @@ void respond_request(http_request_t *req) {
                     if (remain != value)
                         osds[id].opal = result & 0xFF;
                 }
+                else if (EQUALS(key, "anchor"))
+                    osds[id].anchor = region_anchor_parse(value);
                 else if (EQUALS(key, "posx")) {
                     short result = strtol(value, &remain, 10);
                     if (remain != value)
@@ -1526,10 +1528,11 @@ void respond_request(http_request_t *req) {
             "Content-Type: application/json;charset=UTF-8\r\n"
             "Connection: close\r\n"
             "\r\n"
-            "{\"id\":%d,\"color\":\"#%x\",\"opal\":%d,\"pos\":[%d,%d],"
+            "{\"id\":%d,\"color\":\"#%x\",\"opal\":%d,\"anchor\":\"%s\",\"pos\":[%d,%d],"
             "\"font\":\"%s\",\"size\":%.1f,\"text\":\"%s\",\"img\":\"%s\","
             "\"outl\":\"#%x\",\"thick\":%.1f}",
-            id, color, osds[id].opal, osds[id].posx, osds[id].posy,
+            id, color, osds[id].opal, osd_anchors[(unsigned char)osds[id].anchor % 9],
+            osds[id].posx, osds[id].posy,
             osds[id].font, osds[id].size, osds[id].text, osds[id].img,
             osds[id].outl, osds[id].thick);
         send_and_close(req->clntFd, response, respLen);
