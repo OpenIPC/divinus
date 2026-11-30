@@ -164,6 +164,7 @@ int app_config_save(void) {
     fprintf(file, "mp4:\n");
     fprintf(file, "  enable: %s\n", app_config.mp4_enable ? "true" : "false");
     fprintf(file, "  codec: %s\n", app_config.mp4_codecH265 ? "H.265" : "H.264");
+    fprintf(file, "  audio: %s\n", app_config.mp4_audio ? "true" : "false");
     fprintf(file, "  mode: %d\n", app_config.mp4_mode);
     fprintf(file, "  width: %d\n", app_config.mp4_width);
     fprintf(file, "  height: %d\n", app_config.mp4_height);
@@ -269,6 +270,7 @@ enum ConfigError app_config_parse(void) {
     app_config.audio_gain = 0;
     app_config.jpeg_enable = false;
     app_config.mp4_enable = false;
+    app_config.mp4_audio = true;
 
     app_config.mjpeg_enable = false;
     app_config.mjpeg_fps = 15;
@@ -511,6 +513,8 @@ enum ConfigError app_config_parse(void) {
 
     parse_bool(&ini, "mp4", "enable", &app_config.mp4_enable);
     if (app_config.mp4_enable) {
+        /* MP3 from the built-in encoder is rejected by strict browser decoders */
+        parse_bool(&ini, "mp4", "audio", &app_config.mp4_audio);
         {
             const char *possible_values[] = {"H.264", "H.265", "H264", "H265", "AVC", "HEVC"};
             const int count = sizeof(possible_values) / sizeof(const char *);

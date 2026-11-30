@@ -124,6 +124,7 @@ static bool record_open_locked(void) {
     recordState.sequence_number = 0;
     recordState.base_data_offset = 0;
     recordState.base_media_decode_time = 0;
+    recordState.audio_media_decode_time = 0;
     recordState.nals_count = 0;
     recordState.default_sample_duration = default_sample_size;
     recordLastFlush = recordStartTime;
@@ -212,6 +213,7 @@ static bool record_emit_fragment_locked(void) {
         recordState.sequence_number = 0;
         recordState.base_data_offset = buf.offset;
         recordState.base_media_decode_time = 0;
+        recordState.audio_media_decode_time = 0;
         recordState.nals_count = 0;
         recordState.default_sample_duration = default_sample_size;
         recordState.header_sent = true;
