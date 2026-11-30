@@ -1641,6 +1641,17 @@ void respond_request(http_request_t *req) {
                     /* Terminated, and within the buffer: strncpy at 32 left a
                        longer format unterminated over what was there before. */
                     snprintf(timefmt, sizeof(timefmt), "%.32s", value);
+                } else if (EQUALS(key, "tz")) {
+                    /* POSIX TZ rule, e.g. CST6CDT,M3.2.0,M11.1.0. Kept where the
+                     * rest of the system reads it, and applied right away. */
+                    FILE *tzf;
+                    if (strlen(value) < 64 && !strpbrk(value, "\n\r\"'`$;|&") &&
+                        (tzf = fopen("/etc/TZ", "w"))) {
+                        fprintf(tzf, "%s\n", value);
+                        fclose(tzf);
+                        setenv("TZ", value, 1);
+                        tzset();
+                    }
                 } else if (EQUALS(key, "ts")) {
                     long long result = strtoll(value, &remain, 10);
                     if (remain == value) continue;
@@ -1656,7 +1667,8 @@ void respond_request(http_request_t *req) {
             "Content-Type: application/json;charset=UTF-8\r\n"
             "Connection: close\r\n"
             "\r\n"
-            "{\"fmt\":\"%s\",\"ts\":%lld}", timefmt, (long long)t.tv_sec);
+            "{\"fmt\":\"%s\",\"ts\":%lld,\"tz\":\"%s\"}", timefmt, (long long)t.tv_sec,
+            getenv("TZ") ? getenv("TZ") : "");
         send_and_close(req->clntFd, response, respLen);
         return;
     }
