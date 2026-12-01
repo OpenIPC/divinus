@@ -93,6 +93,8 @@ static int __tcp_flush_each(struct list_t *e, void *v)
 
 static inline int __transfer_nal_h26x(struct list_head_t *trans_list, unsigned char *nalptr, size_t nalsize, char isH265)
 {
+    if (nalsize < 4) return SUCCESS;
+
     struct nal_rtp_t rtp;
     unsigned int nri = isH265 ? (nalptr[0] & 0x81) : (nalptr[0] & 0x60);
     unsigned int pt  = isH265 ? (nalptr[0] >> 1 & 0x3F) : (nalptr[0] & 0x1F);
@@ -107,8 +109,6 @@ static inline int __transfer_nal_h26x(struct list_head_t *trans_list, unsigned c
     p_header->x = 0;
     p_header->cc = 0;
     p_header->pt = 96 & 0x7F;
-
-    if (nalsize < 4) return SUCCESS;
 
     if (nalsize <= __RTP_MAXPAYLOADSIZE) {
         /* single packet */
@@ -537,6 +537,22 @@ int rtp_send_h26x(rtsp_handle h, hal_vidstream *stream, char isH265)
         for (int i = 0; i < stream->count; i++) {
             unsigned char *data = stream->pack[i].data + stream->pack[i].offset;
             size_t length = stream->pack[i].length - stream->pack[i].offset;
+
+            /* Fast path: HALs delivering one Annex-B NAL per pack (e.g. Hisi/Goke)
+             * expose uncached DMA buffers; avoid scanning the full payload byte-by-byte. */
+            size_t sc = 0;
+            if (stream->pack[i].naluCnt == 1 && length >= 4 && data[0] == 0 && data[1] == 0) {
+                if (data[2] == 1)
+                    sc = 3;
+                else if (data[2] == 0 && data[3] == 1)
+                    sc = 4;
+            }
+            if (sc > 0) {
+                if (length - sc >= 4)
+                    ASSERT(__transfer_nal_h26x(&(trans.list_head), data + sc, length - sc, h->isH265) == SUCCESS, goto error);
+                continue;
+            }
+
             unsigned char *nalptr = data;
             size_t single_len = 0;
             while (nal_split(data, &nalptr, &single_len, length) == SUCCESS) {
