@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 enum NalUnitType {                    //   Table 7-1 NAL unit type codes
     NalUnitType_Unspecified = 0,      // Unspecified
@@ -38,13 +39,18 @@ enum NalUnitType {                    //   Table 7-1 NAL unit type codes
 static inline unsigned int nal_find_startcode(const unsigned char *buf,
     unsigned int off, unsigned int len)
 {
-    for (; off + 2 < len; off++) {
-        if (buf[off] == 0 && buf[off + 1] == 0) {
+    while (off + 2 < len) {
+        const unsigned char *p = (const unsigned char *)memchr(buf + off, 0, len - 2 - off);
+        if (!p)
+            return len;
+        off = (unsigned int)(p - buf);
+        if (buf[off + 1] == 0) {
             if (buf[off + 2] == 1)
                 return off;
             if (off + 3 < len && buf[off + 2] == 0 && buf[off + 3] == 1)
                 return off;
         }
+        off++;
     }
     return len;
 }
