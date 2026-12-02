@@ -21,6 +21,7 @@ extern int (*i3_aud_cb)(hal_audframe*);
 extern int (*i3_vid_cb)(char, hal_vidstream*);
 
 void i3_hal_deinit(void);
+void i3_property_set(const char *name, const char *value);
 int i3_hal_init(void);
 
 void i3_audio_deinit(void);

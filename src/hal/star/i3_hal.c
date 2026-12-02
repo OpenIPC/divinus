@@ -87,6 +87,68 @@ static char i3_vi_of[I3_VENC_CHN_NUM] = { 0, 1, 2 };
 #define I3_LOAD(field, name) \
     if (!(i3.field = hal_symbol_load("i3_hal", i3.handle, name))) return EXIT_FAILURE
 
+/*
+ * The vendor libraries read tuning values ("mi.vi.sub.width" and so on) through
+ * an Android-style property store that the stock firmware fills with a
+ * property service. There is no such service here, so the store is written
+ * directly: a 32 KiB area in /dev/__properties__ in the classic bionic layout
+ * (count, serial, magic, version, table of contents at 32, 128-byte records
+ * from 1024: name[32], serial = value length << 24, value[92]).
+ * Call i3_property_set() before i3_hal_init().
+ */
+#define I3_PROP_SIZE 32768
+#define I3_PROP_MAX 64
+static struct { char name[32]; char value[92]; } i3_props[I3_PROP_MAX];
+static int i3_prop_num;
+
+void i3_property_set(const char *name, const char *value)
+{
+    int i;
+    for (i = 0; i < i3_prop_num; i++)
+        if (!strcmp(i3_props[i].name, name)) break;
+    if (i == I3_PROP_MAX || strlen(name) >= sizeof(i3_props[0].name) ||
+        strlen(value) >= sizeof(i3_props[0].value)) return;
+    strcpy(i3_props[i].name, name);
+    strcpy(i3_props[i].value, value);
+    if (i == i3_prop_num) i3_prop_num++;
+}
+
+static void i3_property_commit(void)
+{
+    if (!i3_prop_num) return;
+    unsigned char *area = calloc(1, I3_PROP_SIZE);
+    if (!area) return;
+    unsigned int *head = (unsigned int*)area;
+    head[0] = i3_prop_num;
+    head[2] = 0x504f5250;
+    head[3] = 0x45434f76;
+    for (int i = 0; i < i3_prop_num; i++) {
+        unsigned int off = 1024 + i * 128;
+        head[8 + i] = (unsigned int)strlen(i3_props[i].name) << 24 | off;
+        strcpy((char*)area + off, i3_props[i].name);
+        *(unsigned int*)(area + off + 32) = (unsigned int)strlen(i3_props[i].value) << 24;
+        strcpy((char*)area + off + 36, i3_props[i].value);
+    }
+    // The reader insists on a root-owned file that others cannot write
+    FILE *file = fopen("/dev/__properties__", "wb");
+    if (file) {
+        fwrite(area, 1, I3_PROP_SIZE, file);
+        fclose(file);
+        chmod("/dev/__properties__", 0644);
+    }
+    free(area);
+
+    // OpenIPC's own libat.so keeps the settings in the process instead (read
+    // from /etc/sigmastar.conf), so hand them to it as well where it is used.
+    void *at = dlopen("libat.so", RTLD_LAZY | RTLD_GLOBAL);
+    if (at) {
+        int (*set)(const char*, const char*) = dlsym(at, "property_set");
+        if (set && !dlsym(at, "__system_property_area__"))
+            for (int i = 0; i < i3_prop_num; i++)
+                set(i3_props[i].name, i3_props[i].value);
+    }
+}
+
 void i3_hal_deinit(void)
 {
     if (i3.handle) dlclose(i3.handle);
@@ -95,6 +157,8 @@ void i3_hal_deinit(void)
 
 int i3_hal_init(void)
 {
+    i3_property_commit();
+
     // libmi.so and libmi_isp.so use each other's symbols. glibc resolves that
     // lazily when both are preloaded; musl needs libmi_isp.so opened first with
     // RTLD_GLOBAL, so its pending symbols are bound when libmi.so arrives.
