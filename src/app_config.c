@@ -160,6 +160,8 @@ int app_config_save(void) {
     fprintf(file, "  bitrate: %d\n", app_config.audio_bitrate);
     fprintf(file, "  gain: %d\n", app_config.audio_gain);
     fprintf(file, "  srate: %d\n", app_config.audio_srate);
+    if (app_config.audio_speaker_amp_pin != 999)
+        fprintf(file, "  speaker_amp_pin: %d\n", app_config.audio_speaker_amp_pin);
 
     fprintf(file, "mp4:\n");
     fprintf(file, "  enable: %s\n", app_config.mp4_enable ? "true" : "false");
@@ -267,6 +269,7 @@ enum ConfigError app_config_parse(void) {
     app_config.audio_enable = false;
     app_config.audio_bitrate = 128;
     app_config.audio_gain = 0;
+    app_config.audio_speaker_amp_pin = 999;
     app_config.jpeg_enable = false;
     app_config.mp4_enable = false;
 
@@ -507,6 +510,8 @@ enum ConfigError app_config_parse(void) {
         parse_int(&ini, "audio", "gain", -60, 30, &app_config.audio_gain);
         parse_int(&ini, "audio", "srate", 8000, 96000,
             &app_config.audio_srate);
+        parse_int(&ini, "audio", "speaker_amp_pin", 0, 999,
+            &app_config.audio_speaker_amp_pin);
     }
 
     parse_bool(&ini, "mp4", "enable", &app_config.mp4_enable);

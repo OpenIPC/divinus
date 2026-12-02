@@ -154,8 +154,14 @@ static struct {
     int (*mixerSetEnum)(void*, const char*);
 } i3a;
 
+static pthread_t i3_spk_pid;
+static char i3_spk_run;
+static void i3_speaker_reset(void);
+
 void i3_audio_deinit(void)
 {
+    if (i3_spk_run) { i3_spk_run = 0; pthread_join(i3_spk_pid, NULL); }
+    i3_speaker_reset();
     if (i3a.pcm) { i3a.pcmClose(i3a.pcm); i3a.pcm = NULL; }
     if (i3a.handle) { dlclose(i3a.handle); i3a.handle = NULL; }
 }
@@ -203,6 +209,166 @@ int i3_audio_init(int samplerate, int gain)
     }
 
     return EXIT_SUCCESS;
+}
+
+/*
+ * Speaker (talk-back). PCM handed to i3_speaker_write() is queued and played by
+ * a thread through the same ALSA card. Where the kernel's amp-gpio switches the
+ * amplifier nothing else is needed. On the Imou LOOC 2 it is not that pin: the
+ * amplifier sits on GPIO 18 (PAD_FUART_CTS, RIU 0x103c2c, bit 4 out / bit 5
+ * oen) and wants the vendor's enable sequence - idle low, seven fast low/high
+ * pulses, then high (pdc.ko gPaCfg). Sysfs GPIO is far too slow for that, so
+ * the pad register is driven directly, only when that pin is configured
+ * (audio.speaker_amp_pin: 18).
+ */
+#include <fcntl.h>
+#include <pthread.h>
+#include <sys/mman.h>
+
+#define I3_SPK_RING (16000 * 2)
+static short i3_spk_ring[I3_SPK_RING];
+static unsigned int i3_spk_head, i3_spk_fill;
+static pthread_mutex_t i3_spk_mtx = PTHREAD_MUTEX_INITIALIZER;
+// 1 the playback device is open, -1 it failed to open, 0 neither yet
+static volatile int i3_spk_state;
+static int i3_spk_amp_pin = 999;
+
+// Drop what was queued, so it is not played after audio is restarted
+static void i3_speaker_reset(void)
+{
+    pthread_mutex_lock(&i3_spk_mtx);
+    i3_spk_head = i3_spk_fill = 0;
+    pthread_mutex_unlock(&i3_spk_mtx);
+    i3_spk_state = 0;
+}
+static void i3_spk_spin(int n) { volatile int i; for (i = 0; i < n; i++); }
+
+void i3_speaker_amp_pin(int pin)
+{
+    if (pin != 999 && pin != 18)
+        HAL_WARNING("i3_aud", "Speaker amplifier pin %d is not supported "
+            "(only 18), left to the kernel\n", pin);
+    i3_spk_amp_pin = pin;
+}
+
+static void i3_speaker_amp(char on)
+{
+    if (i3_spk_amp_pin != 18) return;
+    int fd = open("/dev/mem", O_RDWR | O_SYNC);
+    if (fd < 0) return;
+    void *map = mmap(NULL, 0x1000, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0x1F207000);
+    close(fd);
+    if (map == MAP_FAILED) return;
+    volatile unsigned short *reg = (volatile unsigned short*)((char*)map + 0x858);
+    unsigned short lo = *reg & ~0x30, hi = lo | 0x10;
+    *reg = lo;
+    if (on) {
+        usleep(2000);
+        for (int i = 0; i < 7; i++) { *reg = lo; i3_spk_spin(75); *reg = hi; i3_spk_spin(75); }
+        *reg = hi;
+    }
+    munmap(map, 0x1000);
+}
+
+static void *i3_speaker_thread(void *arg)
+{
+    static short period[I3_AUD_SAMPLES];
+    void *pcm = NULL;
+    int (*pcmWrite)(void*, const void*, unsigned int) = dlsym(i3a.handle, "pcm_write");
+    unsigned int idle = 0;
+
+    while (keepRunning && i3_spk_run && pcmWrite) {
+        pthread_mutex_lock(&i3_spk_mtx);
+        unsigned int n = MIN(i3_spk_fill, I3_AUD_SAMPLES);
+        for (unsigned int i = 0; i < n; i++)
+            period[i] = i3_spk_ring[(i3_spk_head + i) % I3_SPK_RING];
+        i3_spk_head = (i3_spk_head + n) % I3_SPK_RING;
+        i3_spk_fill -= n;
+        pthread_mutex_unlock(&i3_spk_mtx);
+
+        if (!n) {
+            // Nothing to say: play silence for a moment (network gaps), then
+            // switch the amplifier off and release the device.
+            if (pcm && ++idle > 20) {
+                i3_speaker_amp(0);
+                i3a.pcmClose(pcm);
+                pcm = NULL;
+                i3_spk_state = 0;
+            }
+            if (!pcm) { usleep(20000); continue; }
+        } else idle = 0;
+        memset(period + n, 0, (I3_AUD_SAMPLES - n) * sizeof(short));
+
+        if (!pcm) {
+            i3_pcm_config config;
+            memset(&config, 0, sizeof(config));
+            config.channels = 1;
+            config.rate = 16000;
+            config.period_size = I3_AUD_SAMPLES;
+            config.period_count = 4;
+            pcm = i3a.pcmOpen(0, 0, 0, &config);
+            if (!pcm || !i3a.pcmReady(pcm)) {
+                if (pcm) i3a.pcmClose(pcm);
+                pcm = NULL;
+                i3_spk_state = -1;
+                usleep(200000);
+                continue;
+            }
+            i3_spk_state = 1;
+            // DAC first, then the amplifier, so it does not pop
+            static short silence[I3_AUD_SAMPLES];
+            pcmWrite(pcm, silence, sizeof(silence));
+            i3_speaker_amp(1);
+        }
+        if (pcmWrite(pcm, period, sizeof(period))) usleep(10000);
+    }
+
+    i3_speaker_amp(0);
+    if (pcm) i3a.pcmClose(pcm);
+    i3_spk_state = 0;
+    return NULL;
+}
+
+// Codec playback volume, 0..94 (the driver default is 64); -1 only reads it
+int i3_speaker_volume(int volume)
+{
+    static int current = -1;
+    void *mixer, *ctl;
+    if (volume >= 0 && i3a.mixerOpen && i3a.mixerByName && i3a.mixerSet && (mixer = i3a.mixerOpen(0))) {
+        if ((ctl = i3a.mixerByName(mixer, "Main Playback Volume")) &&
+            !i3a.mixerSet(ctl, 0, MIN(volume, 94)))
+            current = MIN(volume, 94);
+        if (i3a.mixerClose) i3a.mixerClose(mixer);
+    }
+    return current;
+}
+
+// 16 kHz mono signed 16-bit samples for the speaker
+int i3_speaker_write(const short *pcm, unsigned int samples)
+{
+    if (!i3a.handle || !i3a.pcmOpen) return EXIT_FAILURE;
+    if (!i3_spk_run) {
+        i3_spk_run = 1;
+        if (pthread_create(&i3_spk_pid, NULL, i3_speaker_thread, NULL)) {
+            i3_spk_run = 0;
+            return EXIT_FAILURE;
+        }
+    }
+    pthread_mutex_lock(&i3_spk_mtx);
+    for (unsigned int i = 0; i < samples; i++) {
+        if (i3_spk_fill == I3_SPK_RING) { // full: drop the oldest
+            i3_spk_head = (i3_spk_head + 1) % I3_SPK_RING;
+            i3_spk_fill--;
+        }
+        i3_spk_ring[(i3_spk_head + i3_spk_fill++) % I3_SPK_RING] = pcm[i];
+    }
+    pthread_mutex_unlock(&i3_spk_mtx);
+
+    // Report a playback device that does not open instead of success: wait
+    // briefly for the thread's next attempt when it is not open yet.
+    if (i3_spk_state < 0) i3_spk_state = 0;
+    for (int i = 0; i < 50 && !i3_spk_state; i++) usleep(10000);
+    return i3_spk_state < 0 ? EXIT_FAILURE : EXIT_SUCCESS;
 }
 
 void *i3_audio_thread(void)

@@ -26,6 +26,9 @@ int i3_hal_init(void);
 void i3_audio_deinit(void);
 int i3_audio_init(int samplerate, int gain);
 void *i3_audio_thread(void);
+void i3_speaker_amp_pin(int pin);
+int i3_speaker_write(const short *pcm, unsigned int samples);
+int i3_speaker_volume(int volume);
 
 int i3_channel_bind(char index, char framerate);
 int i3_channel_create(char index, short width, short height, char jpeg);

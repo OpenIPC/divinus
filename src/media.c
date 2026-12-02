@@ -562,7 +562,10 @@ int media_audio_enable(void) {
 
     switch (plat) {
 #if defined(__ARM_PCS_VFP)
-        case HAL_PLATFORM_I3:  ret = i3_audio_init(app_config.audio_srate, app_config.audio_gain); break;
+        case HAL_PLATFORM_I3:
+            i3_speaker_amp_pin(app_config.audio_speaker_amp_pin);
+            ret = i3_audio_init(app_config.audio_srate, app_config.audio_gain);
+            break;
         case HAL_PLATFORM_I6:  ret = i6_audio_init(app_config.audio_srate, app_config.audio_gain); break;
         case HAL_PLATFORM_I6C: ret = i6c_audio_init(app_config.audio_srate, app_config.audio_gain); break;
         case HAL_PLATFORM_M6:  ret = m6_audio_init(app_config.audio_srate, app_config.audio_gain); break;
