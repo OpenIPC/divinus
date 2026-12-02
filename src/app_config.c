@@ -358,6 +358,10 @@ enum ConfigError app_config_parse(void) {
     err =
         parse_bool(&ini, "night_mode", "enable", &app_config.night_mode_enable);
     #define PIN_MAX 95
+    /* The lamp works without the day/night logic, so its pin is read either way */
+    parse_int(
+        &ini, "night_mode", "white_led_pin", 0, PIN_MAX,
+        &app_config.white_led_pin);
     if (app_config.night_mode_enable) {
         {
             int pin;
@@ -377,9 +381,6 @@ enum ConfigError app_config_parse(void) {
         parse_int(
             &ini, "night_mode", "ir_led_pin", 0, PIN_MAX,
             &app_config.ir_led_pin);
-        parse_int(
-            &ini, "night_mode", "white_led_pin", 0, PIN_MAX,
-            &app_config.white_led_pin);
         parse_int(
             &ini, "night_mode", "pin_switch_delay_us", 0, 1000,
             &app_config.pin_switch_delay_us);

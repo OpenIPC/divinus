@@ -43,9 +43,11 @@ void night_irled(bool enable) {
 bool night_whiteled_on(void) { return whiteled; }
 
 void night_whiteled(bool enable) {
-    if (app_config.white_led_pin != 999)
-        gpio_write(app_config.white_led_pin, enable);
-    whiteled = enable;
+    if (app_config.white_led_pin == 999) return;
+    /* Usable with night mode off, when the night thread has not opened the GPIO chip */
+    gpio_init();
+    if (!gpio_write(app_config.white_led_pin, enable))
+        whiteled = enable;
 }
 
 static void night_lamp(bool enable) {

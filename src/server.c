@@ -1332,10 +1332,21 @@ void respond_request(http_request_t *req) {
     }
     if (EQUALS(req->uri, "/api/lamp")) {
         /* White lamp only; unlike /api/night this leaves the day/night logic alone */
-        if (req->query) {
-            if (strstr(req->query, "on=1") || strstr(req->query, "on=true")) night_whiteled(1);
-            else if (strstr(req->query, "on=0") || strstr(req->query, "on=false")) night_whiteled(0);
-            else if (strstr(req->query, "toggle")) night_whiteled(!night_whiteled_on());
+        while (req->query) {
+            char *value = split(&req->query, "&");
+            if (!value || !*value) continue;
+            unescape_uri(value);
+            char *key = split(&value, "=");
+            if (!key || !*key) continue;
+            if (EQUALS(key, "toggle") ||
+                (EQUALS(key, "on") && value && EQUALS_CASE(value, "toggle")))
+                night_whiteled(!night_whiteled_on());
+            else if (EQUALS(key, "on") && value) {
+                if (EQUALS_CASE(value, "true") || EQUALS(value, "1"))
+                    night_whiteled(1);
+                else if (EQUALS_CASE(value, "false") || EQUALS(value, "0"))
+                    night_whiteled(0);
+            }
         }
         respLen = sprintf(response,
             "HTTP/1.1 200 OK\r\n"
