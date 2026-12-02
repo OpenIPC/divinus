@@ -1584,7 +1584,7 @@ void respond_request(http_request_t *req) {
         time_t startTime = record_start_time();
         if (startTime) {
             struct tm tm_buf, *tm_info = localtime_r(&startTime, &tm_buf);
-            strftime(start_time, sizeof(start_time), "%Y-%m-%dT%H:%M:%SZ", tm_info);
+            strftime(start_time, sizeof(start_time), "%Y-%m-%d %H:%M:%S", tm_info);
         }
 
         respLen = sprintf(response,
@@ -1641,21 +1641,44 @@ void respond_request(http_request_t *req) {
                     /* Terminated, and within the buffer: strncpy at 32 left a
                        longer format unterminated over what was there before. */
                     snprintf(timefmt, sizeof(timefmt), "%.32s", value);
+                } else if (EQUALS(key, "tz")) {
+                    /* POSIX TZ rule, e.g. CST6CDT,M3.2.0,M11.1.0. Kept where the
+                     * rest of the system reads it, and applied right away. */
+                    FILE *tzf;
+                    if (strlen(value) < 64 && !strpbrk(value, "\n\r\"'`$;|&\\") &&
+                        (tzf = fopen("/etc/TZ.tmp", "w"))) {
+                        /* Replace the file only once the new rule is fully
+                           written, so a failed write keeps the old one. */
+                        int ok = fprintf(tzf, "%s\n", value) > 0;
+                        if (fclose(tzf)) ok = 0;
+                        if (ok && !rename("/etc/TZ.tmp", "/etc/TZ")) {
+                            setenv("TZ", value, 1);
+                            tzset();
+                        } else
+                            remove("/etc/TZ.tmp");
+                    }
                 } else if (EQUALS(key, "ts")) {
-                    short result = strtol(value, &remain, 10);
-                    if (remain == value) continue;
+                    long long result = strtoll(value, &remain, 10);
+                    /* Whole number only, and one that fits time_t (32 bits on
+                       some targets). */
+                    if (remain == value || *remain || (time_t)result != result)
+                        continue;
                     t.tv_sec = result;
+                    t.tv_nsec = 0;
                     clock_settime(CLOCK_REALTIME, &t);
                 }
             }
         }
         clock_gettime(CLOCK_REALTIME, &t);
+        /* Not escaped below: a rule with a quote or backslash is left out. */
+        const char *tz = getenv("TZ");
         respLen = sprintf(response,
             "HTTP/1.1 200 OK\r\n"
             "Content-Type: application/json;charset=UTF-8\r\n"
             "Connection: close\r\n"
             "\r\n"
-            "{\"fmt\":\"%s\",\"ts\":%zu}", timefmt, t.tv_sec);
+            "{\"fmt\":\"%s\",\"ts\":%lld,\"tz\":\"%s\"}", timefmt, (long long)t.tv_sec,
+            tz && !strpbrk(tz, "\"\\") ? tz : "");
         send_and_close(req->clntFd, response, respLen);
         return;
     }

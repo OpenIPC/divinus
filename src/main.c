@@ -36,6 +36,20 @@ void handle_exit(int signo) {
 }
 
 int main(int argc, char *argv[]) {
+    /* The system keeps its time zone rule in /etc/TZ; pick it up when the
+     * environment did not hand one over (timestamps in the OSD and file names). */
+    if (!getenv("TZ")) {
+        char tz[64] = {0};
+        FILE *tzf = fopen("/etc/TZ", "r");
+        if (tzf) {
+            if (fgets(tz, sizeof(tz), tzf)) {
+                tz[strcspn(tz, "\r\n")] = 0;
+                if (*tz) setenv("TZ", tz, 1);
+            }
+            fclose(tzf);
+        }
+    }
+    tzset();
     {
         struct sigaction sa;
         memset(&sa, 0, sizeof(sa));
