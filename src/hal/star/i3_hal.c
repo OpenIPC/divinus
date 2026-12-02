@@ -74,6 +74,9 @@ int (*i3_aud_cb)(hal_audframe*);
 int (*i3_vid_cb)(char, hal_vidstream*);
 
 static char i3_vi_on[I3_VENC_CHN_NUM], i3_venc_on[I3_VENC_CHN_NUM], i3_bound[I3_VENC_CHN_NUM];
+// Held by the video thread while it uses an encoder, so a channel is not
+// stopped and destroyed between getting and releasing its stream
+static pthread_mutex_t i3_venc_mtx = PTHREAD_MUTEX_INITIALIZER;
 static i3_dim i3_chn_dim[I3_VENC_CHN_NUM];
 // VI channel feeding each encoder. Normally the same index; snapshots use the
 // camera component's dedicated still-image port (VI channel 3), the only one
@@ -84,68 +87,6 @@ static char i3_vi_of[I3_VENC_CHN_NUM] = { 0, 1, 2 };
 #define I3_LOAD(field, name) \
     if (!(i3.field = hal_symbol_load("i3_hal", i3.handle, name))) return EXIT_FAILURE
 
-/*
- * The vendor libraries read tuning values ("mi.vi.sub.width" and so on) through
- * an Android-style property store that the stock firmware fills with a
- * property service. There is no such service here, so the store is written
- * directly: a 32 KiB area in /dev/__properties__ in the classic bionic layout
- * (count, serial, magic, version, table of contents at 32, 128-byte records
- * from 1024: name[32], serial = value length << 24, value[92]).
- * Call i3_property_set() before i3_hal_init().
- */
-#define I3_PROP_SIZE 32768
-#define I3_PROP_MAX 64
-static struct { char name[32]; char value[92]; } i3_props[I3_PROP_MAX];
-static int i3_prop_num;
-
-void i3_property_set(const char *name, const char *value)
-{
-    int i;
-    for (i = 0; i < i3_prop_num; i++)
-        if (!strcmp(i3_props[i].name, name)) break;
-    if (i == I3_PROP_MAX || strlen(name) >= sizeof(i3_props[0].name) ||
-        strlen(value) >= sizeof(i3_props[0].value)) return;
-    strcpy(i3_props[i].name, name);
-    strcpy(i3_props[i].value, value);
-    if (i == i3_prop_num) i3_prop_num++;
-}
-
-static void i3_property_commit(void)
-{
-    if (!i3_prop_num) return;
-    unsigned char *area = calloc(1, I3_PROP_SIZE);
-    if (!area) return;
-    unsigned int *head = (unsigned int*)area;
-    head[0] = i3_prop_num;
-    head[2] = 0x504f5250;
-    head[3] = 0x45434f76;
-    for (int i = 0; i < i3_prop_num; i++) {
-        unsigned int off = 1024 + i * 128;
-        head[8 + i] = (unsigned int)strlen(i3_props[i].name) << 24 | off;
-        strcpy((char*)area + off, i3_props[i].name);
-        *(unsigned int*)(area + off + 32) = (unsigned int)strlen(i3_props[i].value) << 24;
-        strcpy((char*)area + off + 36, i3_props[i].value);
-    }
-    // The reader insists on a root-owned file that others cannot write
-    FILE *file = fopen("/dev/__properties__", "wb");
-    if (file) {
-        fwrite(area, 1, I3_PROP_SIZE, file);
-        fclose(file);
-        chmod("/dev/__properties__", 0644);
-    }
-    free(area);
-
-    // OpenIPC's own libat.so keeps the settings in the process instead (read
-    // from /etc/sigmastar.conf), so hand them to it as well where it is used.
-    void *at = dlopen("libat.so", RTLD_LAZY | RTLD_GLOBAL);
-    if (at) {
-        int (*set)(const char*, const char*) = dlsym(at, "property_set");
-        if (set && !dlsym(at, "__system_property_area__"))
-            for (int i = 0; i < i3_prop_num; i++)
-                set(i3_props[i].name, i3_props[i].value);
-    }
-}
-
 void i3_hal_deinit(void)
 {
     if (i3.handle) dlclose(i3.handle);
@@ -154,8 +95,6 @@ void i3_hal_deinit(void)
 
 int i3_hal_init(void)
 {
-    i3_property_commit();
-
     // libmi.so and libmi_isp.so use each other's symbols. glibc resolves that
     // lazily when both are preloaded; musl needs libmi_isp.so opened first with
     // RTLD_GLOBAL, so its pending symbols are bound when libmi.so arrives.
@@ -215,12 +154,8 @@ static struct {
     int (*mixerSetEnum)(void*, const char*);
 } i3a;
 
-static pthread_t i3_spk_pid;
-static char i3_spk_run;
-
 void i3_audio_deinit(void)
 {
-    if (i3_spk_run) { i3_spk_run = 0; pthread_join(i3_spk_pid, NULL); }
     if (i3a.pcm) { i3a.pcmClose(i3a.pcm); i3a.pcm = NULL; }
     if (i3a.handle) { dlclose(i3a.handle); i3a.handle = NULL; }
 }
@@ -241,15 +176,15 @@ int i3_audio_init(int samplerate, int gain)
     i3a.mixerSet = dlsym(i3a.handle, "mixer_ctl_set_value");
     i3a.mixerSetEnum = dlsym(i3a.handle, "mixer_ctl_set_enum_by_string");
 
-    // Select the microphone and map the generic gain (dB-ish, 0..) onto the
-    // codec's capture volume range (0..94, 64 is the driver default).
+    // Select the microphone. The generic gain (-60..30) moves the codec's
+    // capture volume (0..94) away from the driver default of 64; 0 keeps it.
     void *mixer;
     if (i3a.mixerOpen && i3a.mixerByName && (mixer = i3a.mixerOpen(0))) {
         void *ctl;
         if (i3a.mixerSetEnum && (ctl = i3a.mixerByName(mixer, "ADC Mux")))
             i3a.mixerSetEnum(ctl, "Mic-in");
-        if (i3a.mixerSet && gain > 0 && (ctl = i3a.mixerByName(mixer, "Main Capture Volume")))
-            i3a.mixerSet(ctl, 0, MIN(MAX(gain, 0), 94));
+        if (i3a.mixerSet && gain && (ctl = i3a.mixerByName(mixer, "Main Capture Volume")))
+            i3a.mixerSet(ctl, 0, MIN(MAX(64 + gain, 0), 94));
         if (i3a.mixerClose) i3a.mixerClose(mixer);
     }
 
@@ -267,134 +202,6 @@ int i3_audio_init(int samplerate, int gain)
         HAL_ERROR("i3_aud", "Opening the capture device at %d Hz failed!\n", samplerate);
     }
 
-    return EXIT_SUCCESS;
-}
-
-/*
- * Speaker (talk-back). PCM handed to i3_speaker_write() is queued and played by
- * a thread through the same ALSA card. The amplifier on this board (Imou LOOC 2)
- * is not the kernel's amp-gpio: it sits on GPIO 18 (PAD_FUART_CTS, RIU 0x103c2c,
- * bit 4 out / bit 5 oen) and wants the vendor's enable sequence - idle low,
- * seven fast low/high pulses, then high (pdc.ko gPaCfg). Sysfs GPIO is far too
- * slow for that, so the pad register is driven directly.
- */
-#include <fcntl.h>
-#include <pthread.h>
-#include <sys/mman.h>
-
-#define I3_SPK_RING (16000 * 2)
-static short i3_spk_ring[I3_SPK_RING];
-static unsigned int i3_spk_head, i3_spk_fill;
-static pthread_mutex_t i3_spk_mtx = PTHREAD_MUTEX_INITIALIZER;
-static void i3_spk_spin(int n) { volatile int i; for (i = 0; i < n; i++); }
-
-static void i3_speaker_amp(char on)
-{
-    int fd = open("/dev/mem", O_RDWR | O_SYNC);
-    if (fd < 0) return;
-    void *map = mmap(NULL, 0x1000, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0x1F207000);
-    close(fd);
-    if (map == MAP_FAILED) return;
-    volatile unsigned short *reg = (volatile unsigned short*)((char*)map + 0x858);
-    unsigned short lo = *reg & ~0x30, hi = lo | 0x10;
-    *reg = lo;
-    if (on) {
-        usleep(2000);
-        for (int i = 0; i < 7; i++) { *reg = lo; i3_spk_spin(75); *reg = hi; i3_spk_spin(75); }
-        *reg = hi;
-    }
-    munmap(map, 0x1000);
-}
-
-static void *i3_speaker_thread(void *arg)
-{
-    static short period[I3_AUD_SAMPLES];
-    void *pcm = NULL;
-    int (*pcmWrite)(void*, const void*, unsigned int) = dlsym(i3a.handle, "pcm_write");
-    unsigned int idle = 0;
-
-    while (keepRunning && i3_spk_run && pcmWrite) {
-        pthread_mutex_lock(&i3_spk_mtx);
-        unsigned int n = MIN(i3_spk_fill, I3_AUD_SAMPLES);
-        for (unsigned int i = 0; i < n; i++)
-            period[i] = i3_spk_ring[(i3_spk_head + i) % I3_SPK_RING];
-        i3_spk_head = (i3_spk_head + n) % I3_SPK_RING;
-        i3_spk_fill -= n;
-        pthread_mutex_unlock(&i3_spk_mtx);
-
-        if (!n) {
-            // Nothing to say: play silence for a moment (network gaps), then
-            // switch the amplifier off and release the device.
-            if (pcm && ++idle > 20) {
-                i3_speaker_amp(0);
-                i3a.pcmClose(pcm);
-                pcm = NULL;
-            }
-            if (!pcm) { usleep(20000); continue; }
-        } else idle = 0;
-        memset(period + n, 0, (I3_AUD_SAMPLES - n) * sizeof(short));
-
-        if (!pcm) {
-            i3_pcm_config config;
-            memset(&config, 0, sizeof(config));
-            config.channels = 1;
-            config.rate = 16000;
-            config.period_size = I3_AUD_SAMPLES;
-            config.period_count = 4;
-            pcm = i3a.pcmOpen(0, 0, 0, &config);
-            if (!pcm || !i3a.pcmReady(pcm)) {
-                if (pcm) i3a.pcmClose(pcm);
-                pcm = NULL;
-                usleep(200000);
-                continue;
-            }
-            // DAC first, then the amplifier, so it does not pop
-            static short silence[I3_AUD_SAMPLES];
-            pcmWrite(pcm, silence, sizeof(silence));
-            i3_speaker_amp(1);
-        }
-        if (pcmWrite(pcm, period, sizeof(period))) usleep(10000);
-    }
-
-    i3_speaker_amp(0);
-    if (pcm) i3a.pcmClose(pcm);
-    return NULL;
-}
-
-// Codec playback volume, 0..94 (the driver default is 64); -1 only reads it
-int i3_speaker_volume(int volume)
-{
-    static int current = -1;
-    void *mixer, *ctl;
-    if (volume >= 0 && i3a.mixerOpen && i3a.mixerByName && i3a.mixerSet && (mixer = i3a.mixerOpen(0))) {
-        if ((ctl = i3a.mixerByName(mixer, "Main Playback Volume")) &&
-            !i3a.mixerSet(ctl, 0, MIN(volume, 94)))
-            current = MIN(volume, 94);
-        if (i3a.mixerClose) i3a.mixerClose(mixer);
-    }
-    return current;
-}
-
-// 16 kHz mono signed 16-bit samples for the speaker
-int i3_speaker_write(const short *pcm, unsigned int samples)
-{
-    if (!i3a.handle || !i3a.pcmOpen) return EXIT_FAILURE;
-    if (!i3_spk_run) {
-        i3_spk_run = 1;
-        if (pthread_create(&i3_spk_pid, NULL, i3_speaker_thread, NULL)) {
-            i3_spk_run = 0;
-            return EXIT_FAILURE;
-        }
-    }
-    pthread_mutex_lock(&i3_spk_mtx);
-    for (unsigned int i = 0; i < samples; i++) {
-        if (i3_spk_fill == I3_SPK_RING) { // full: drop the oldest
-            i3_spk_head = (i3_spk_head + 1) % I3_SPK_RING;
-            i3_spk_fill--;
-        }
-        i3_spk_ring[(i3_spk_head + i3_spk_fill++) % I3_SPK_RING] = pcm[i];
-    }
-    pthread_mutex_unlock(&i3_spk_mtx);
     return EXIT_SUCCESS;
 }
 
@@ -508,157 +315,6 @@ int i3_channel_grayscale(char enable)
     return ret;
 }
 
-/*
- * On-screen display through the vendor MI_OSD "widget" API (signatures recovered
- * from libmi.so). Bitmap widgets need the hardware graphics plane, which the
- * library keeps off (mi.osd.gop.use, also 0 in the stock firmware; forcing it
- * to 1 or 3 through the property store kills the pipeline at start), so this
- * uses the software-blended YUV widgets the stock firmware uses:
- *   MI_OSD_CreateYuvWidget(&handle, viChn, data, size, &position, width, height)
- *   MI_OSD_UpdateYuvWidget(handle, data, size, &position, width, height)
- *   MI_OSD_UpdateCanvas(viChn), MI_OSD_DestroyWidget(handle)
- * The picture is NV12 (Y plane, then interleaved UV at half height) and a Y of
- * zero marks a transparent pixel. Widgets are attached to a VI channel, so
- * they show up on the stream encoded from it.
- */
-#define I3_OSD_NUM 10
-typedef struct { unsigned int x, y; } i3_osd_pos;
-// One widget per region and encoder channel: the main stream, a sub-stream and
-// the snapshot channel come from different VI channels at different sizes.
-static void *i3_osd_widget[I3_OSD_NUM][I3_VENC_CHN_NUM];
-static hal_rect i3_osd_rect[I3_OSD_NUM];
-static char i3_osd_plate[I3_OSD_NUM];
-
-void i3_region_init(void) { memset(i3_osd_widget, 0, sizeof(i3_osd_widget)); }
-
-void i3_region_destroy(char handle)
-{
-    int (*destroy)(void*) = dlsym(i3.handle, "MI_OSD_DestroyWidget");
-    int (*canvas)(int) = dlsym(i3.handle, "MI_OSD_UpdateCanvas");
-    if (handle < 0 || handle >= I3_OSD_NUM || !destroy) return;
-    for (char c = 0; c < I3_VENC_CHN_NUM; c++) {
-        if (!i3_osd_widget[handle][c]) continue;
-        destroy(i3_osd_widget[handle][c]);
-        i3_osd_widget[handle][c] = NULL;
-        if (canvas) canvas(i3_vi_of[c]);
-    }
-}
-
-void i3_region_deinit(void)
-{
-    for (char i = 0; i < I3_OSD_NUM; i++) i3_region_destroy(i);
-}
-
-int i3_region_create(char handle, hal_rect rect, short opacity)
-{
-    if (handle < 0 || handle >= I3_OSD_NUM) return EXIT_FAILURE;
-    i3_osd_rect[handle] = rect;
-    i3_osd_plate[handle] = opacity < 255; // translucent: text on a plate
-    return EXIT_SUCCESS;
-}
-
-int i3_region_setbitmap(int handle, hal_bitmap *bitmap)
-{
-    int (*create)(void**, int, void*, unsigned int, i3_osd_pos*, unsigned int, unsigned int) =
-        dlsym(i3.handle, "MI_OSD_CreateYuvWidget");
-    int (*update)(void*, void*, unsigned int, i3_osd_pos*, unsigned int, unsigned int) =
-        dlsym(i3.handle, "MI_OSD_UpdateYuvWidget");
-    int (*canvas)(int) = dlsym(i3.handle, "MI_OSD_UpdateCanvas");
-    if (handle < 0 || handle >= I3_OSD_NUM || !create || !update || !bitmap->data)
-        return EXIT_FAILURE;
-    if (!i3_chn_dim[0].width || !i3_chn_dim[0].height) return EXIT_FAILURE;
-
-    const unsigned short *src = bitmap->data;
-    unsigned int sw = bitmap->dim.width, sh = bitmap->dim.height;
-    int ret = EXIT_SUCCESS;
-
-    for (char c = 0; c < I3_VENC_CHN_NUM; c++) {
-        if (!i3_venc_on[c] || !i3_chn_dim[c].width) continue;
-        // Positions and sizes are given for the main stream; other channels
-        // get the same picture scaled to their frame (16.16 fixed point).
-        unsigned int scale = ((unsigned int)i3_chn_dim[c].width << 16) / i3_chn_dim[0].width;
-        unsigned int tw = MAX(2, (sw * scale) >> 16), th = MAX(2, (sh * scale) >> 16);
-        unsigned int pad = i3_osd_plate[handle] ? MAX(2, (8 * scale) >> 16) : 0;
-
-        // ARGB1555 -> NV12 with Y = 0 as the transparent key; even dimensions.
-        // The widgets have no alpha, so the plate behind the text (opacity
-        // below 255) is drawn as a sparse grid of black pixels: one in four
-        // reads as roughly a quarter opacity once scaled and encoded.
-        unsigned int w = (tw + 2 * pad + 1) & ~1, h = (th + 2 * pad + 1) & ~1, size = w * h * 3 / 2;
-        unsigned char *yuv = calloc(1, size);
-        if (!yuv) return EXIT_FAILURE;
-        memset(yuv + w * h, 128, w * h / 2);
-        if (pad)
-            for (unsigned int y = 0; y < h; y += 2)
-                for (unsigned int x = 0; x < w; x += 2)
-                    yuv[y * w + x] = 16;
-        for (unsigned int y = 0; y < th; y++) {
-            unsigned int y0 = ((unsigned long long)y << 16) / scale, y1 = ((unsigned long long)(y + 1) << 16) / scale;
-            if (y1 > sh) y1 = sh;
-            if (y1 <= y0) y1 = y0 + 1;
-            for (unsigned int x = 0; x < tw; x++) {
-                unsigned int x0 = ((unsigned long long)x << 16) / scale, x1 = ((unsigned long long)(x + 1) << 16) / scale;
-                if (x1 > sw) x1 = sw;
-                if (x1 <= x0) x1 = x0 + 1;
-                // Of the source pixels under this one keep the brightest opaque
-                // one, so thin strokes survive scaling down
-                int best = -1, br = 0, bg = 0, bb = 0;
-                for (unsigned int yy = y0; yy < y1 && yy < sh; yy++)
-                    for (unsigned int xx = x0; xx < x1 && xx < sw; xx++) {
-                        unsigned short p = src[yy * sw + xx];
-                        if (!(p & 0x8000)) continue;
-                        int r = (p >> 10 & 31) * 255 / 31, g = (p >> 5 & 31) * 255 / 31, b = (p & 31) * 255 / 31;
-                        int luma = (77 * r + 150 * g + 29 * b) >> 8;
-                        if (luma > best) { best = luma; br = r; bg = g; bb = b; }
-                    }
-                if (best < 0) continue;
-                unsigned int ox = x + pad, oy = y + pad;
-                yuv[oy * w + ox] = best < 16 ? 16 : best;
-                unsigned char *uv = yuv + w * h + (oy / 2) * w + (ox & ~1);
-                uv[0] = ((-43 * br - 85 * bg + 128 * bb) >> 8) + 128;
-                uv[1] = ((128 * br - 107 * bg - 21 * bb) >> 8) + 128;
-            }
-        }
-
-        // The plate grows around the text instead of pushing it away from its place
-        int px0 = (int)((i3_osd_rect[handle].x * scale) >> 16) - (int)pad;
-        int py0 = (int)((i3_osd_rect[handle].y * scale) >> 16) - (int)pad;
-        int maxx = (int)i3_chn_dim[c].width - (int)w, maxy = (int)i3_chn_dim[c].height - (int)h;
-        if (px0 > maxx) px0 = maxx;
-        if (py0 > maxy) py0 = maxy;
-        i3_osd_pos pos = { (px0 < 0 ? 0 : px0) & ~1, (py0 < 0 ? 0 : py0) & ~1 };
-        int cret;
-        if (i3_osd_widget[handle][c])
-            cret = update(i3_osd_widget[handle][c], yuv, size, &pos, w, h);
-        else if ((cret = create(&i3_osd_widget[handle][c], i3_vi_of[c], yuv, size, &pos, w, h)))
-            i3_osd_widget[handle][c] = NULL;
-        if (!cret && canvas) canvas(i3_vi_of[c]);
-        if (cret) ret = cret;
-        free(yuv);
-    }
-    return ret;
-}
-
-// Auto-exposure state from the vendor ISP library. MI_ISP_QueryExposureInfo(chn, out)
-// fills a 556-byte record: stable, reach-boundary, FNx10, sensor gain, ISP gain,
-// shutter (us), LumY, AvgY, 128-bin histogram, LVx10, BV, scene target.
-int i3_exposure_info(unsigned int *sensorGain, unsigned int *ispGain,
-    unsigned int *shutterUs, unsigned int *avgY, int *bv)
-{
-    static int (*query)(int, void*);
-    static unsigned int info[160];
-    if (!query && !(query = dlsym(RTLD_DEFAULT, "MI_ISP_QueryExposureInfo")))
-        return EXIT_FAILURE;
-    memset(info, 0, sizeof(info));
-    if (query(0, info)) return EXIT_FAILURE;
-    if (sensorGain) *sensorGain = info[3];
-    if (ispGain) *ispGain = info[4];
-    if (shutterUs) *shutterUs = info[5];
-    if (avgY) *avgY = info[7];
-    if (bv) *bv = (int)info[137];
-    return EXIT_SUCCESS;
-}
-
 int i3_channel_unbind(char index)
 {
     i3_sys_bind source = { I3_SYS_MOD_VI, 0, i3_vi_of[index] };
@@ -671,7 +327,14 @@ int i3_channel_unbind(char index)
     return EXIT_SUCCESS;
 }
 
-int i3_config_load(char *path) { return EXIT_SUCCESS; }
+// The vendor library loads the sensor tuning itself (sensor_db.cfg names the
+// IQ file), so a separate sensor_config is not applied here.
+int i3_config_load(char *path)
+{
+    HAL_WARNING("i3_isp", "sensor_config %s is not applied, the vendor "
+        "library loads its own tuning\n", path);
+    return EXIT_SUCCESS;
+}
 
 int i3_pipeline_create(char sensor, short width, short height, char mirror, char flip, char framerate)
 {
@@ -679,6 +342,8 @@ int i3_pipeline_create(char sensor, short width, short height, char mirror, char
     memset(&device, 0, sizeof(device));
     device.source = I3_VI_SRC_CAMERA;
     device.srcFps = (float)framerate;
+    if (mirror || flip)
+        HAL_WARNING("i3_vi", "Mirror and flip are not supported yet, ignored\n");
 
     return i3.viSetDev(&device);
 }
@@ -726,7 +391,8 @@ int i3_video_create(char index, hal_vidconfig *config)
         if (!config->framerate) config->framerate = 5;
         if (!config->gop) config->gop = config->framerate;
     } else
-        channel.attrib.h26x.profile = MIN(config->profile, 2);
+        channel.attrib.h26x.profile =
+            MIN(config->profile, config->codec == HAL_VIDCODEC_H265 ? 1 : 2);
     channel.attrib.capt.width = config->width;
     channel.attrib.capt.height = config->height;
     channel.attrib.pixFmt = I3_PIXFMT_YUV420SP;
@@ -742,6 +408,9 @@ int i3_video_create(char index, hal_vidconfig *config)
         channel.rate.cbr.maxQual = config->maxQual ? config->maxQual : 45;
         channel.rate.cbr.minQual = config->minQual ? config->minQual : 20;
     } else {
+        if (config->mode != HAL_VIDMODE_VBR)
+            HAL_WARNING("i3_venc", "Only CBR and VBR are supported, "
+                "channel %d uses VBR\n", index);
         channel.rate.mode = 1;
         channel.rate.vbr.gop = config->gop;
         channel.rate.vbr.statTime = 1;
@@ -764,12 +433,14 @@ int i3_video_create(char index, hal_vidconfig *config)
 
 int i3_video_destroy(char index)
 {
+    pthread_mutex_lock(&i3_venc_mtx);
     i3_state[index].enable = 0;
     i3_state[index].payload = HAL_VIDCODEC_UNSPEC;
 
     i3_channel_unbind(index);
     if (i3_venc_on[index]) { i3.vencDestroy(index); i3_venc_on[index] = 0; }
     i3_vi_of[index] = index;
+    pthread_mutex_unlock(&i3_venc_mtx);
 
     return EXIT_SUCCESS;
 }
@@ -826,13 +497,20 @@ int i3_video_snapshot_grab(char index, char quality, hal_jpegdata *jpeg)
         unsigned int length = stream[1];
         // Skip anything that is not a complete JPEG (starts FF D8).
         if (data && length > 4 && data[0] == 0xFF && data[1] == 0xD8) {
-            if (length > jpeg->length) {
-                jpeg->data = realloc(jpeg->data, length);
+            unsigned char *buf = jpeg->data;
+            if (length > jpeg->length && (buf = realloc(jpeg->data, length))) {
+                jpeg->data = buf;
                 jpeg->length = length;
             }
-            memcpy(jpeg->data, data, length);
-            jpeg->jpegSize = length;
-            ret = EXIT_SUCCESS;
+            if (buf && length <= jpeg->length) {
+                memcpy(jpeg->data, data, length);
+                jpeg->jpegSize = length;
+                ret = EXIT_SUCCESS;
+            } else {
+                HAL_DANGER("i3_venc", "No memory for a %u byte snapshot!\n", length);
+                i3.vencRelease(index, stream);
+                break;
+            }
         }
         i3.vencRelease(index, stream);
         if (!ret) break;
@@ -848,18 +526,33 @@ void *i3_video_thread(void)
 {
     int ret;
     unsigned int stream[I3_STRM_WORDS];
+    char busy = 0;
 
     while (keepRunning) {
-        char active = 0;
+        // With several channels running, each one is only polled briefly, so
+        // a slow one (MJPEG at a few frames per second) does not hold up the
+        // others; a single channel can wait for its next frame.
+        unsigned int wait = busy > 1 ? 10 : 200;
+        char got = 0;
+        busy = 0;
         for (char i = 0; i < I3_VENC_CHN_NUM; i++) {
-            if (!i3_state[i].enable || !i3_state[i].mainLoop) continue;
-            if (!i3_venc_on[i] || !i3_bound[i]) continue;
-            active = 1;
+            pthread_mutex_lock(&i3_venc_mtx);
+            if (!i3_state[i].enable || !i3_state[i].mainLoop ||
+                !i3_venc_on[i] || !i3_bound[i]) {
+                pthread_mutex_unlock(&i3_venc_mtx);
+                continue;
+            }
+            busy++;
 
             memset(stream, 0, sizeof(stream));
-            // A channel that is being restarted fails at once instead of
-            // waiting out the timeout; don't spin on it.
-            if (i3.vencGet(i, stream, 200)) { usleep(10000); continue; }
+            if (i3.vencGet(i, stream, wait)) {
+                pthread_mutex_unlock(&i3_venc_mtx);
+                // A channel that is being restarted fails at once instead of
+                // waiting out the timeout; don't spin on it.
+                if (wait > 10) usleep(10000);
+                continue;
+            }
+            got = 1;
 
             unsigned char *data = (unsigned char*)(unsigned long)stream[0];
             unsigned int length = stream[1];
@@ -873,12 +566,16 @@ void *i3_video_thread(void)
                 outPack[0].timestamp =
                     ((unsigned long long)stream[3] << 32) | stream[2];
 
+                // Split the Annex-B frame at its start codes. A pack holds
+                // up to 8 units; anything after that stays in the last one.
+                const unsigned int max = sizeof(outPack[0].nalu) / sizeof(outPack[0].nalu[0]);
                 unsigned int n = 0, sc, scanOff = 0;
                 char h26x = i3_state[i].payload == HAL_VIDCODEC_H264 ||
                     i3_state[i].payload == HAL_VIDCODEC_H265;
-                while (h26x && n < 7 &&
+                while (h26x && n < max &&
                        (sc = nal_find_startcode(data, scanOff, length)) < length) {
                     unsigned int scLen = (data[sc + 2] == 1) ? 3 : 4;
+                    if (sc + scLen >= length) break;
                     outPack[0].nalu[n].type = i3_state[i].payload == HAL_VIDCODEC_H264
                         ? (data[sc + scLen] & 0x1F)
                         : ((data[sc + scLen] & 0x7E) >> 1);
@@ -887,10 +584,9 @@ void *i3_video_thread(void)
                     scanOff = sc + scLen;
                 }
                 outPack[0].naluCnt = n;
-                outPack[0].nalu[n].offset = length;
-                for (n = 0; n < outPack[0].naluCnt; n++)
-                    outPack[0].nalu[n].length =
-                        outPack[0].nalu[n + 1].offset - outPack[0].nalu[n].offset;
+                for (unsigned int k = 0; k < n; k++)
+                    outPack[0].nalu[k].length = (k + 1 < n ?
+                        outPack[0].nalu[k + 1].offset : length) - outPack[0].nalu[k].offset;
 
                 outStrm.count = 1;
                 outStrm.seq = 0;
@@ -901,8 +597,10 @@ void *i3_video_thread(void)
             if (ret = i3.vencRelease(i, stream))
                 HAL_WARNING("i3_venc", "Releasing the stream on "
                     "channel %d failed with %#x!\n", i, ret);
+            pthread_mutex_unlock(&i3_venc_mtx);
         }
-        if (!active) usleep(20000);
+        if (!busy) usleep(20000);
+        else if (!got && wait == 10) usleep(2000);
     }
     HAL_INFO("i3_venc", "Shutting down encoding thread...\n");
     return NULL;
