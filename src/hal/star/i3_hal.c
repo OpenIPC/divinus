@@ -74,6 +74,9 @@ int (*i3_aud_cb)(hal_audframe*);
 int (*i3_vid_cb)(char, hal_vidstream*);
 
 static char i3_vi_on[I3_VENC_CHN_NUM], i3_venc_on[I3_VENC_CHN_NUM], i3_bound[I3_VENC_CHN_NUM];
+// Held by the video thread while it uses an encoder, so a channel is not
+// stopped and destroyed between getting and releasing its stream
+static pthread_mutex_t i3_venc_mtx = PTHREAD_MUTEX_INITIALIZER;
 static i3_dim i3_chn_dim[I3_VENC_CHN_NUM];
 // VI channel feeding each encoder. Normally the same index; snapshots use the
 // camera component's dedicated still-image port (VI channel 3), the only one
@@ -173,15 +176,15 @@ int i3_audio_init(int samplerate, int gain)
     i3a.mixerSet = dlsym(i3a.handle, "mixer_ctl_set_value");
     i3a.mixerSetEnum = dlsym(i3a.handle, "mixer_ctl_set_enum_by_string");
 
-    // Select the microphone and map the generic gain (dB-ish, 0..) onto the
-    // codec's capture volume range (0..94, 64 is the driver default).
+    // Select the microphone. The generic gain (-60..30) moves the codec's
+    // capture volume (0..94) away from the driver default of 64; 0 keeps it.
     void *mixer;
     if (i3a.mixerOpen && i3a.mixerByName && (mixer = i3a.mixerOpen(0))) {
         void *ctl;
         if (i3a.mixerSetEnum && (ctl = i3a.mixerByName(mixer, "ADC Mux")))
             i3a.mixerSetEnum(ctl, "Mic-in");
-        if (i3a.mixerSet && gain > 0 && (ctl = i3a.mixerByName(mixer, "Main Capture Volume")))
-            i3a.mixerSet(ctl, 0, MIN(MAX(gain, 0), 94));
+        if (i3a.mixerSet && gain && (ctl = i3a.mixerByName(mixer, "Main Capture Volume")))
+            i3a.mixerSet(ctl, 0, MIN(MAX(64 + gain, 0), 94));
         if (i3a.mixerClose) i3a.mixerClose(mixer);
     }
 
@@ -324,7 +327,14 @@ int i3_channel_unbind(char index)
     return EXIT_SUCCESS;
 }
 
-int i3_config_load(char *path) { return EXIT_SUCCESS; }
+// The vendor library loads the sensor tuning itself (sensor_db.cfg names the
+// IQ file), so a separate sensor_config is not applied here.
+int i3_config_load(char *path)
+{
+    HAL_WARNING("i3_isp", "sensor_config %s is not applied, the vendor "
+        "library loads its own tuning\n", path);
+    return EXIT_SUCCESS;
+}
 
 int i3_pipeline_create(char sensor, short width, short height, char mirror, char flip, char framerate)
 {
@@ -332,6 +342,8 @@ int i3_pipeline_create(char sensor, short width, short height, char mirror, char
     memset(&device, 0, sizeof(device));
     device.source = I3_VI_SRC_CAMERA;
     device.srcFps = (float)framerate;
+    if (mirror || flip)
+        HAL_WARNING("i3_vi", "Mirror and flip are not supported yet, ignored\n");
 
     return i3.viSetDev(&device);
 }
@@ -379,7 +391,8 @@ int i3_video_create(char index, hal_vidconfig *config)
         if (!config->framerate) config->framerate = 5;
         if (!config->gop) config->gop = config->framerate;
     } else
-        channel.attrib.h26x.profile = MIN(config->profile, 2);
+        channel.attrib.h26x.profile =
+            MIN(config->profile, config->codec == HAL_VIDCODEC_H265 ? 1 : 2);
     channel.attrib.capt.width = config->width;
     channel.attrib.capt.height = config->height;
     channel.attrib.pixFmt = I3_PIXFMT_YUV420SP;
@@ -395,6 +408,9 @@ int i3_video_create(char index, hal_vidconfig *config)
         channel.rate.cbr.maxQual = config->maxQual ? config->maxQual : 45;
         channel.rate.cbr.minQual = config->minQual ? config->minQual : 20;
     } else {
+        if (config->mode != HAL_VIDMODE_VBR)
+            HAL_WARNING("i3_venc", "Only CBR and VBR are supported, "
+                "channel %d uses VBR\n", index);
         channel.rate.mode = 1;
         channel.rate.vbr.gop = config->gop;
         channel.rate.vbr.statTime = 1;
@@ -417,12 +433,14 @@ int i3_video_create(char index, hal_vidconfig *config)
 
 int i3_video_destroy(char index)
 {
+    pthread_mutex_lock(&i3_venc_mtx);
     i3_state[index].enable = 0;
     i3_state[index].payload = HAL_VIDCODEC_UNSPEC;
 
     i3_channel_unbind(index);
     if (i3_venc_on[index]) { i3.vencDestroy(index); i3_venc_on[index] = 0; }
     i3_vi_of[index] = index;
+    pthread_mutex_unlock(&i3_venc_mtx);
 
     return EXIT_SUCCESS;
 }
@@ -479,13 +497,20 @@ int i3_video_snapshot_grab(char index, char quality, hal_jpegdata *jpeg)
         unsigned int length = stream[1];
         // Skip anything that is not a complete JPEG (starts FF D8).
         if (data && length > 4 && data[0] == 0xFF && data[1] == 0xD8) {
-            if (length > jpeg->length) {
-                jpeg->data = realloc(jpeg->data, length);
+            unsigned char *buf = jpeg->data;
+            if (length > jpeg->length && (buf = realloc(jpeg->data, length))) {
+                jpeg->data = buf;
                 jpeg->length = length;
             }
-            memcpy(jpeg->data, data, length);
-            jpeg->jpegSize = length;
-            ret = EXIT_SUCCESS;
+            if (buf && length <= jpeg->length) {
+                memcpy(jpeg->data, data, length);
+                jpeg->jpegSize = length;
+                ret = EXIT_SUCCESS;
+            } else {
+                HAL_DANGER("i3_venc", "No memory for a %u byte snapshot!\n", length);
+                i3.vencRelease(index, stream);
+                break;
+            }
         }
         i3.vencRelease(index, stream);
         if (!ret) break;
@@ -501,18 +526,33 @@ void *i3_video_thread(void)
 {
     int ret;
     unsigned int stream[I3_STRM_WORDS];
+    char busy = 0;
 
     while (keepRunning) {
-        char active = 0;
+        // With several channels running, each one is only polled briefly, so
+        // a slow one (MJPEG at a few frames per second) does not hold up the
+        // others; a single channel can wait for its next frame.
+        unsigned int wait = busy > 1 ? 10 : 200;
+        char got = 0;
+        busy = 0;
         for (char i = 0; i < I3_VENC_CHN_NUM; i++) {
-            if (!i3_state[i].enable || !i3_state[i].mainLoop) continue;
-            if (!i3_venc_on[i] || !i3_bound[i]) continue;
-            active = 1;
+            pthread_mutex_lock(&i3_venc_mtx);
+            if (!i3_state[i].enable || !i3_state[i].mainLoop ||
+                !i3_venc_on[i] || !i3_bound[i]) {
+                pthread_mutex_unlock(&i3_venc_mtx);
+                continue;
+            }
+            busy++;
 
             memset(stream, 0, sizeof(stream));
-            // A channel that is being restarted fails at once instead of
-            // waiting out the timeout; don't spin on it.
-            if (i3.vencGet(i, stream, 200)) { usleep(10000); continue; }
+            if (i3.vencGet(i, stream, wait)) {
+                pthread_mutex_unlock(&i3_venc_mtx);
+                // A channel that is being restarted fails at once instead of
+                // waiting out the timeout; don't spin on it.
+                if (wait > 10) usleep(10000);
+                continue;
+            }
+            got = 1;
 
             unsigned char *data = (unsigned char*)(unsigned long)stream[0];
             unsigned int length = stream[1];
@@ -526,12 +566,16 @@ void *i3_video_thread(void)
                 outPack[0].timestamp =
                     ((unsigned long long)stream[3] << 32) | stream[2];
 
+                // Split the Annex-B frame at its start codes. A pack holds
+                // up to 8 units; anything after that stays in the last one.
+                const unsigned int max = sizeof(outPack[0].nalu) / sizeof(outPack[0].nalu[0]);
                 unsigned int n = 0, sc, scanOff = 0;
                 char h26x = i3_state[i].payload == HAL_VIDCODEC_H264 ||
                     i3_state[i].payload == HAL_VIDCODEC_H265;
-                while (h26x && n < 7 &&
+                while (h26x && n < max &&
                        (sc = nal_find_startcode(data, scanOff, length)) < length) {
                     unsigned int scLen = (data[sc + 2] == 1) ? 3 : 4;
+                    if (sc + scLen >= length) break;
                     outPack[0].nalu[n].type = i3_state[i].payload == HAL_VIDCODEC_H264
                         ? (data[sc + scLen] & 0x1F)
                         : ((data[sc + scLen] & 0x7E) >> 1);
@@ -540,10 +584,9 @@ void *i3_video_thread(void)
                     scanOff = sc + scLen;
                 }
                 outPack[0].naluCnt = n;
-                outPack[0].nalu[n].offset = length;
-                for (n = 0; n < outPack[0].naluCnt; n++)
-                    outPack[0].nalu[n].length =
-                        outPack[0].nalu[n + 1].offset - outPack[0].nalu[n].offset;
+                for (unsigned int k = 0; k < n; k++)
+                    outPack[0].nalu[k].length = (k + 1 < n ?
+                        outPack[0].nalu[k + 1].offset : length) - outPack[0].nalu[k].offset;
 
                 outStrm.count = 1;
                 outStrm.seq = 0;
@@ -554,8 +597,10 @@ void *i3_video_thread(void)
             if (ret = i3.vencRelease(i, stream))
                 HAL_WARNING("i3_venc", "Releasing the stream on "
                     "channel %d failed with %#x!\n", i, ret);
+            pthread_mutex_unlock(&i3_venc_mtx);
         }
-        if (!active) usleep(20000);
+        if (!busy) usleep(20000);
+        else if (!got && wait == 10) usleep(2000);
     }
     HAL_INFO("i3_venc", "Shutting down encoding thread...\n");
     return NULL;
