@@ -21,6 +21,8 @@
 #include "hal/types.h"
 
 bool record_start(void);
+bool record_start_for(unsigned int seconds);
+bool record_clip_name(const char *name);
 void record_stop(void);
 void record_stop_after(unsigned int seconds);
 unsigned int record_stop_in(void);

@@ -7,6 +7,7 @@ static pthread_mutex_t recordMtx = PTHREAD_MUTEX_INITIALIZER;
  * outside recordMtx */
 static pthread_mutex_t recordModeMtx = PTHREAD_MUTEX_INITIALIZER;
 static bool recordStorageRw;
+static time_t recordLastRo;
 
 static FILE *recordFile;
 static struct Mp4State recordState;
@@ -37,7 +38,13 @@ static void record_storage_mode(const char *mode) {
     if (strncmp(app_config.record_path, RECORD_CARD_ROOT, strlen(RECORD_CARD_ROOT))) return;
     if (access(RECORD_CARD_TOOL, X_OK)) return;
     snprintf(cmd, sizeof(cmd), RECORD_CARD_TOOL " mount %s >/dev/null 2>&1", mode);
-    if (system(cmd)) HAL_WARNING("record", "Storage could not be switched to '%s'\n", mode);
+    if (system(cmd)) {
+        HAL_WARNING("record", "Storage could not be switched to '%s'\n", mode);
+        /* The card may still be writable: keep trying to return it to
+         * read-only from record_tick() */
+        recordStorageRw = true;
+        return;
+    }
     recordStorageRw = !strcmp(mode, "rw");
 }
 
@@ -102,48 +109,82 @@ static bool record_own_name(const char *name, const char *stem, size_t stemLen,
     return true;
 }
 
+/**
+ * Whether a file in the record path may be listed and served: any .mp4, or
+ * a segment this recorder named itself with the configured extension
+ */
+bool record_clip_name(const char *name) {
+    char stem[sizeof(app_config.record_filename)], ext[16];
+    size_t len = strlen(name);
+
+    if (len > 4 && !strcmp(name + len - 4, ".mp4")) return true;
+    record_name_parts(stem, sizeof(stem), ext, sizeof(ext));
+    return record_own_name(name, stem, strlen(stem), ext, strlen(ext));
+}
+
+static int record_name_cmp(const void *a, const void *b) {
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+static bool record_has_room(void) {
+    struct statvfs vfs;
+
+    /* Without statistics there is nothing sensible to remove */
+    if (statvfs(app_config.record_path, &vfs)) return true;
+    return (unsigned long long)vfs.f_bavail * vfs.f_frsize >=
+        (unsigned long long)app_config.record_reserve << 20;
+}
+
 /* Loop recording: while free space is below the reserve, removes the oldest
- * segment. Only files this recorder named itself are ever touched. Runs
- * without recordMtx, so the encoder thread never waits for the card. */
+ * segments. Only files this recorder named itself are ever touched. The
+ * directory is read once per call. Runs without recordMtx, so the encoder
+ * thread never waits for the card. */
 static void record_make_room(const char *current) {
     char stem[sizeof(app_config.record_filename)], ext[16];
-    size_t stemLen, extLen;
+    char **names = NULL;
+    size_t stemLen, extLen, count = 0, cap = 0, i;
+    struct dirent *ent;
+    DIR *dir;
+
+    if (record_has_room()) return;
 
     record_name_parts(stem, sizeof(stem), ext, sizeof(ext));
     stemLen = strlen(stem);
     extLen = strlen(ext);
 
-    for (int pass = 0; pass < 256; pass++) {
-        struct statvfs vfs;
-        struct dirent *ent;
-        char oldest[256] = "", path[RECORD_PATH_MAX];
-        DIR *dir;
-
-        if (statvfs(app_config.record_path, &vfs)) return;
-        if ((unsigned long long)vfs.f_bavail * vfs.f_frsize >=
-            (unsigned long long)app_config.record_reserve << 20) return;
-
-        if (!(dir = opendir(app_config.record_path))) return;
-        while ((ent = readdir(dir))) {
-            if (strlen(ent->d_name) >= sizeof(oldest)) continue;
-            if (!record_own_name(ent->d_name, stem, stemLen, ext, extLen)) continue;
-            if (!strcmp(ent->d_name, current)) continue;
-            /* Names carry the start time, so the smallest one is the oldest */
-            if (EMPTY(oldest) || strcmp(ent->d_name, oldest) < 0) strcpy(oldest, ent->d_name);
+    if (!(dir = opendir(app_config.record_path))) return;
+    while ((ent = readdir(dir))) {
+        if (!record_own_name(ent->d_name, stem, stemLen, ext, extLen)) continue;
+        if (!strcmp(ent->d_name, current)) continue;
+        if (count == cap) {
+            char **grown = realloc(names, (cap = cap ? cap * 2 : 64) * sizeof(*names));
+            if (!grown) break;
+            names = grown;
         }
-        closedir(dir);
+        if (!(names[count] = strdup(ent->d_name))) break;
+        count++;
+    }
+    closedir(dir);
 
-        if (EMPTY(oldest)) {
-            HAL_WARNING("record", "Storage is low and there is no old segment left to remove\n");
-            return;
-        }
-        snprintf(path, sizeof(path), "%s/%s", app_config.record_path, oldest);
+    /* Names carry the start time, so they sort oldest first */
+    if (count) qsort(names, count, sizeof(*names), record_name_cmp);
+
+    for (i = 0; i < count; i++) {
+        char path[RECORD_PATH_MAX];
+
+        snprintf(path, sizeof(path), "%s/%s", app_config.record_path, names[i]);
         if (unlink(path)) {
             HAL_DANGER("record", "Cannot remove '%s': %s\n", path, strerror(errno));
-            return;
+            break;
         }
         HAL_INFO("record", "Removed oldest segment '%s' to free space\n", path);
+        if (record_has_room()) break;
     }
+    if (i == count)
+        HAL_WARNING("record", "Storage is low and there is no old segment left to remove\n");
+
+    for (i = 0; i < count; i++) free(names[i]);
+    free(names);
 }
 
 static bool record_ensure_dir(const char *path) {
@@ -210,6 +251,8 @@ static void record_close_locked(void) {
 
     if (fflush(recordFile))
         HAL_DANGER("record", "Flushing '%s' failed: %s\n", recordPath, strerror(errno));
+    else if (fdatasync(fileno(recordFile)))
+        HAL_DANGER("record", "Syncing '%s' failed: %s\n", recordPath, strerror(errno));
     if (fclose(recordFile))
         HAL_DANGER("record", "Closing '%s' failed: %s\n", recordPath, strerror(errno));
     else
@@ -247,7 +290,7 @@ static bool record_open_locked(void) {
     recordState.base_media_decode_time = 0;
     recordState.nals_count = 0;
     recordState.default_sample_duration = default_sample_size;
-    recordLastFlush = recordLastSync = recordLastRoom = recordStartTime;
+    recordLastFlush = recordLastSync = recordStartTime;
     recordWaitKey = true;
 
     HAL_INFO("record", "Recording to '%s'\n", recordPath);
@@ -338,23 +381,29 @@ static bool record_should_rotate_locked(void) {
     return now - recordStartTime >= app_config.record_segment_duration;
 }
 
-static void record_flush_locked(void) {
+static bool record_flush_locked(void) {
     time_t now;
 
-    if (!recordFile) return;
+    if (!recordFile) return true;
 
     now = time(NULL);
-    if (now == (time_t)-1 || now == recordLastFlush) return;
+    if (now == (time_t)-1 || now == recordLastFlush) return true;
     recordLastFlush = now;
 
-    if (fflush(recordFile))
+    if (fflush(recordFile)) {
         HAL_DANGER("record", "Flushing '%s' failed: %s\n", recordPath, strerror(errno));
+        return false;
+    }
 
     /* Keep what a power cut can lose down to a few seconds */
     if (now - recordLastSync >= 10) {
         recordLastSync = now;
-        fdatasync(fileno(recordFile));
+        if (fdatasync(fileno(recordFile))) {
+            HAL_DANGER("record", "Syncing '%s' failed: %s\n", recordPath, strerror(errno));
+            return false;
+        }
     }
+    return true;
 }
 
 /**
@@ -371,7 +420,7 @@ bool record_start(void) {
     if (record_on_storage(NULL)) record_make_room("");
 
     pthread_mutex_lock(&recordMtx);
-    recordLastTry = time(NULL);
+    recordLastTry = recordLastRoom = time(NULL);
 
     if (!recordActive) {
         recordStartTime = time(NULL);
@@ -416,6 +465,21 @@ void record_stop_after(unsigned int seconds) {
 }
 
 /**
+ * Starts a recording that ends after the given number of seconds, or an
+ * open-ended one for 0. Repeating it moves the end of a timed recording, but
+ * never puts an end on one that was started without a duration.
+ * @return true once recording, false if the output could not be opened
+ */
+bool record_start_for(unsigned int seconds) {
+    bool wasActive = record_active(), wasTimed = record_stop_in() > 0;
+
+    if (!record_start()) return false;
+    if (!seconds) record_stop_after(0);
+    else if (!wasActive || wasTimed) record_stop_after(seconds);
+    return true;
+}
+
+/**
  * Seconds left of a timed recording, 0 when none is set
  */
 unsigned int record_stop_in(void) {
@@ -437,7 +501,8 @@ void record_tick(void) {
 
     /* A write or rotation failure on the encoder thread ends the recording
      * there; the card goes back to read-only from here. */
-    if (!active && recordStorageRw) {
+    if (!active && recordStorageRw && now - recordLastRo >= 15) {
+        recordLastRo = now;
         pthread_mutex_lock(&recordModeMtx);
         if (!record_active() && recordStorageRw) record_storage_mode("ro");
         pthread_mutex_unlock(&recordModeMtx);
@@ -533,6 +598,7 @@ void record_fragment(char isKey) {
     if (isKey && record_should_rotate_locked() && !record_rotate_locked()) {
         recordActive = false;
         recordStartTime = 0;
+        recordLastTry = time(NULL);
         pthread_mutex_unlock(&recordMtx);
         return;
     }
@@ -544,7 +610,7 @@ void record_fragment(char isKey) {
         recordWaitKey = false;
     }
 
-    if (!record_emit_fragment_locked()) {
+    if (!record_emit_fragment_locked() || !record_flush_locked()) {
         HAL_DANGER("record", "Stopping recording after a write failure!\n");
         record_close_locked();
         recordActive = false;
@@ -554,6 +620,5 @@ void record_fragment(char isKey) {
         return;
     }
 
-    record_flush_locked();
     pthread_mutex_unlock(&recordMtx);
 }

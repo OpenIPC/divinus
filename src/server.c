@@ -632,7 +632,7 @@ static void send_clip_list(int fd) {
 
     while (dir && (ent = readdir(dir))) {
         size_t n = strlen(ent->d_name);
-        if (n < 5 || n > 120 || strcmp(ent->d_name + n - 4, ".mp4")) continue;
+        if (n > 120 || !record_clip_name(ent->d_name)) continue;
         /* Names go into JSON as they are: skip any that would need escaping */
         bool plain = true;
         for (const char *c = ent->d_name; *c && plain; c++)
@@ -680,7 +680,7 @@ static void send_clip(http_request_t *req, const char *name) {
     char *range = request_header("Range");
     size_t n = strlen(name);
 
-    if (n < 5 || n >= sizeof(job->name) || strchr(name, '/') || strcmp(name + n - 4, ".mp4")) {
+    if (n >= sizeof(job->name) || strchr(name, '/') || !record_clip_name(name)) {
         send_http_error(req->clntFd, 404);
         return;
     }
@@ -1812,10 +1812,11 @@ void respond_request(http_request_t *req) {
                 if (record_active()) record_stop();
             } else if (app_config.record_continuous || wantStart) {
                 /* "start&duration=N" records for N seconds, repeating it
-                 * moves the end so an event source can keep it going;
-                 * a plain "start" records until "stop" */
-                if (record_start() && wantStart)
-                    record_stop_after(duration > 0 ? duration : 0);
+                 * moves the end so an event source can keep it going; it
+                 * never ends a recording started without a duration.
+                 * A plain "start" records until "stop" */
+                if (wantStart) record_start_for(duration > 0 ? duration : 0);
+                else record_start();
             }
         }
         char start_time[32] = "", storage[64];
