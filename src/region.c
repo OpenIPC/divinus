@@ -351,6 +351,7 @@ int region_prepare_bitmap(char *path, hal_bitmap *bitmap) {
 void *region_thread(void) {
     switch (plat) {
 #if defined(__ARM_PCS_VFP)
+        case HAL_PLATFORM_I3:  i3_region_init(); break;
         case HAL_PLATFORM_I6:  i6_region_init(); break;
         case HAL_PLATFORM_I6C: i6c_region_init(); break;
         case HAL_PLATFORM_M6:  m6_region_init(); break;
@@ -402,6 +403,10 @@ found_font:;
                         .x = osds[id].posx, .y = osds[id].posy };
                     switch (plat) {
 #if defined(__ARM_PCS_VFP)
+                        case HAL_PLATFORM_I3:
+                            i3_region_create(id, rect, osds[id].opal);
+                            i3_region_setbitmap(id, &bitmap);
+                            break;
                         case HAL_PLATFORM_I6:
                             i6_region_create(id, rect, osds[id].opal);
                             i6_region_setbitmap(id, &bitmap);
@@ -488,6 +493,10 @@ found_font:;
                             .x = osds[id].posx, .y = osds[id].posy };
                         switch (plat) {
 #if defined(__ARM_PCS_VFP)
+                            case HAL_PLATFORM_I3:
+                                i3_region_create(id, rect, osds[id].opal);
+                                i3_region_setbitmap(id, &bitmap);
+                                break;
                             case HAL_PLATFORM_I6:
                                 i6_region_create(id, rect, osds[id].opal);
                                 i6_region_setbitmap(id, &bitmap);
@@ -557,6 +566,7 @@ found_font:;
                 else
                     switch (plat) {
 #if defined(__ARM_PCS_VFP)
+                        case HAL_PLATFORM_I3:  i3_region_destroy(id); break;
                         case HAL_PLATFORM_I6:  i6_region_destroy(id); break;
                         case HAL_PLATFORM_I6C: i6c_region_destroy(id); break;
                         case HAL_PLATFORM_M6:  m6_region_destroy(id); break;
@@ -586,6 +596,7 @@ found_font:;
 
     switch (plat) {
 #if defined(__ARM_PCS_VFP)
+        case HAL_PLATFORM_I3:  i3_region_deinit(); break;
         case HAL_PLATFORM_I6:  i6_region_deinit(); break;
         case HAL_PLATFORM_I6C: i6c_region_deinit(); break;
         case HAL_PLATFORM_M6:  m6_region_deinit(); break;
