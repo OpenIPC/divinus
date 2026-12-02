@@ -315,6 +315,32 @@ int i3_channel_grayscale(char enable)
     return ret;
 }
 
+// Auto-exposure state from the vendor ISP library. MI_ISP_QueryExposureInfo(chn, out)
+// fills a 556-byte record: stable, reach-boundary, FNx10, sensor gain, ISP gain,
+// shutter (us), LumY, AvgY, 128-bin histogram, LVx10, BV, scene target.
+int i3_exposure_info(unsigned int *sensorGain, unsigned int *ispGain,
+    unsigned int *shutterUs, unsigned int *avgY, int *bv)
+{
+    static int (*query)(int, void*);
+    static pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
+    // Per call, and one query at a time: the night thread and the web API
+    // both ask
+    unsigned int info[160];
+    if (!query && !(query = dlsym(RTLD_DEFAULT, "MI_ISP_QueryExposureInfo")))
+        return EXIT_FAILURE;
+    memset(info, 0, sizeof(info));
+    pthread_mutex_lock(&mtx);
+    int ret = query(0, info);
+    pthread_mutex_unlock(&mtx);
+    if (ret) return EXIT_FAILURE;
+    if (sensorGain) *sensorGain = info[3];
+    if (ispGain) *ispGain = info[4];
+    if (shutterUs) *shutterUs = info[5];
+    if (avgY) *avgY = info[7];
+    if (bv) *bv = (int)info[137];
+    return EXIT_SUCCESS;
+}
+
 int i3_channel_unbind(char index)
 {
     i3_sys_bind source = { I3_SYS_MOD_VI, 0, i3_vi_of[index] };

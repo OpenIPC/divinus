@@ -31,6 +31,8 @@ int i3_channel_bind(char index, char framerate);
 int i3_channel_create(char index, short width, short height, char jpeg);
 int i3_channel_grayscale(char enable);
 int i3_channel_unbind(char index);
+int i3_exposure_info(unsigned int *sensorGain, unsigned int *ispGain,
+    unsigned int *shutterUs, unsigned int *avgY, int *bv);
 
 int i3_config_load(char *path);
 
