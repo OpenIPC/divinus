@@ -137,9 +137,13 @@ void *night_thread(void) {
         // No light sensor: decide from how hard the auto-exposure has to work.
         // Exposure index = sensor gain x ISP gain x shutter (relative to 40 ms).
         // raw = the same in 1/1024 steps, for comparing readings in night mode.
-        unsigned int sg, ig, us, luma, over = 0, drop = 0, dwell = 0, wait = 120, base = 0;
+        // The loop runs once per check interval (at least 1 s); the probe
+        // waits below are counted in intervals.
+        unsigned int iv = app_config.check_interval_s > 0 ? app_config.check_interval_s : 1;
+        unsigned int waitFirst = (600 + iv - 1) / iv, waitMax = (3600 + iv - 1) / iv;
+        unsigned int sg, ig, us, luma, over = 0, drop = 0, dwell = 0, wait = waitFirst, base = 0;
         while (keepRunning && nightOn) {
-            for (int i = 0; i < app_config.check_interval_s * 5 && keepRunning && nightOn; i++)
+            for (unsigned int i = 0; i < iv * 5 && keepRunning && nightOn; i++)
                 usleep(200000);
             dwell++;
             if (manual || night_exposure(&sg, &ig, &us, &luma, NULL)) continue;
@@ -152,7 +156,7 @@ void *night_thread(void) {
                 // Two readings in a row and at least six intervals in day mode
                 if (over >= 2 && dwell >= 6) {
                     night_mode(true);
-                    over = drop = dwell = base = 0; wait = 120;
+                    over = drop = dwell = base = 0; wait = waitFirst;
                 }
                 continue;
             }
@@ -170,11 +174,20 @@ void *night_thread(void) {
             if (dwell < 3 || (drop < 2 && dwell < wait)) continue;
             // Switch the lamps off for a moment and see whether there is light
             // without them.
+            // The auto-exposure needs a moment to follow: wait at least 2.4 s,
+            // then until two readings in a row are within 10% (at most 6 s).
             night_irled(false);
-            for (int i = 0; i < 12 && keepRunning && nightOn; i++) usleep(200000);
-            bool lit = !night_exposure(&sg, &ig, &us, &luma, NULL) && (luma >= 30 ||
-                (unsigned int)((unsigned long long)sg * ig / 1024 * us / 40000 / 1024)
-                    < app_config.exposure_night * 2 / 3);
+            bool lit = false;
+            unsigned int last = 0;
+            for (int i = 0; i < 30 && keepRunning && nightOn; i++) {
+                usleep(200000);
+                if (i < 11 || (i - 11) % 2) continue;
+                if (night_exposure(&sg, &ig, &us, &luma, NULL)) { lit = false; break; }
+                unsigned int now = (unsigned int)((unsigned long long)sg * ig / 1024 * us / 40000);
+                lit = luma >= 30 || now / 1024 < app_config.exposure_night * 2 / 3;
+                if (i > 11 && now * 10 >= last * 9 && now * 9 <= last * 10) break;
+                last = now;
+            }
             // Interrupted (manual mode, settings change): the lamps go back on
             // as they were before the probe.
             if (manual || !nightOn || !keepRunning) { night_irled(true); continue; }
@@ -182,7 +195,7 @@ void *night_thread(void) {
             else {
                 // Still dark: lamps back on, wait longer before the next timed probe
                 night_irled(true);
-                if (drop < 2 && wait < 720) wait = wait * 2 > 720 ? 720 : wait * 2;
+                if (drop < 2 && wait < waitMax) wait = wait * 2 > waitMax ? waitMax : wait * 2;
             }
             over = drop = dwell = base = 0;
         }

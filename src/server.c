@@ -1333,6 +1333,9 @@ void respond_request(http_request_t *req) {
     if (EQUALS(req->uri, "/api/night")) {
         if (req->query) {
             char *remain;
+            // Stop the night thread first, so settings given here are not
+            // overridden by a switch or probe it is still finishing.
+            night_disable();
             while (req->query) {
                 char *value = split(&req->query, "&");
                 if (!value || !*value) continue;
@@ -1389,7 +1392,6 @@ void respond_request(http_request_t *req) {
                 }
             }
 
-            night_disable();
             if (app_config.night_mode_enable) night_enable();
         }
         unsigned int expo[4] = {0};

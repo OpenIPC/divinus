@@ -407,13 +407,14 @@ enum ConfigError app_config_parse(void) {
         parse_int(
             &ini, "night_mode", "adc_threshold", INT_MIN, INT_MAX,
             &app_config.adc_threshold);
-        parse_int(
-            &ini, "night_mode", "exposure_night", 0, 100000,
-            &app_config.exposure_night);
-        parse_int(
-            &ini, "night_mode", "exposure_day", 0, 100000,
-            &app_config.exposure_day);
     }
+    // Read even when disabled, so enabling through the API can use them
+    parse_int(
+        &ini, "night_mode", "exposure_night", 0, 100000,
+        &app_config.exposure_night);
+    parse_int(
+        &ini, "night_mode", "exposure_day", 0, 100000,
+        &app_config.exposure_day);
 
     err = parse_bool(&ini, "isp", "mirror", &app_config.mirror);
     if (err != CONFIG_OK)
