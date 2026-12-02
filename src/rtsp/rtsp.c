@@ -450,7 +450,7 @@ static int __message_proc_sock(struct list_t *e, void *p)
                     base64_encode(valid + 6, cred, strlen(cred));
                     if (!strcmp(h->pass, "@system")) {
                         char *given = buf + strlen(__STR_AUTH) + 2;
-                        isAuthValid = !strncmp(given, "Basic ", 6) && sysauth_check_basic(given + 6);
+                        isAuthValid = !strncmp(given, "Basic ", 6) && sysauth_check_basic(given + 6, h->user, con->addr.sin_addr.s_addr);
                     } else
                     isAuthValid = !strncmp(buf + strlen(__STR_AUTH) + 2, valid, strlen(valid));
              } else if (SCMP(__STR_CSEQ, buf)) {

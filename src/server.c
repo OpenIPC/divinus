@@ -742,9 +742,15 @@ void respond_request(http_request_t *req) {
             strcpy(valid, "Basic ");
             base64_encode(valid + 6, cred, strlen(cred));
 
-            bool granted = EQUALS(app_config.web_auth_pass, "@system") ?
-                (auth && STARTS_WITH(auth, "Basic ") && sysauth_check_basic(auth + 6)) :
-                (auth && EQUALS(auth, valid));
+            bool granted;
+            if (EQUALS(app_config.web_auth_pass, "@system")) {
+                struct sockaddr_in peer = {0};
+                socklen_t peer_len = sizeof(peer);
+                getpeername(req->clntFd, (struct sockaddr *)&peer, &peer_len);
+                granted = auth && STARTS_WITH(auth, "Basic ") &&
+                    sysauth_check_basic(auth + 6, app_config.web_auth_user, peer.sin_addr.s_addr);
+            } else
+                granted = auth && EQUALS(auth, valid);
             if (!granted) {
                 respLen = sprintf(response,
                     "HTTP/1.1 401 Unauthorized\r\n"
