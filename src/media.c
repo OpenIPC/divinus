@@ -23,13 +23,14 @@ static unsigned int audDrops;
 #define OPUS_KBPS 32
 static void *opusEnc;
 static int (*opus_encode_fn)(void*, const short*, int, unsigned char*, int);
+static void (*opus_destroy_fn)(void*);
 static short opusPcm[960];
 static unsigned int opusPos, opusFrame;
+static char opusTried;
 
 static char mp4_opus_ready(void) {
-    static char tried;
-    if (tried) return opusEnc != NULL;
-    tried = 1;
+    if (opusTried) return opusEnc != NULL;
+    opusTried = 1;
     unsigned int srate = app_config.audio_srate;
     if (srate != 8000 && srate != 12000 && srate != 16000 && srate != 24000 && srate != 48000)
         return 0;
@@ -38,6 +39,7 @@ static char mp4_opus_ready(void) {
     void *(*create)(int, int, int, int*) = dlsym(lib, "opus_encoder_create");
     int (*ctl)(void*, int, ...) = dlsym(lib, "opus_encoder_ctl");
     opus_encode_fn = dlsym(lib, "opus_encode");
+    opus_destroy_fn = dlsym(lib, "opus_encoder_destroy");
     int err = 0;
     if (!create || !ctl || !opus_encode_fn ||
         !(opusEnc = create(srate, 1, 2048 /* OPUS_APPLICATION_VOIP */, &err)) || err) {
@@ -49,6 +51,23 @@ static char mp4_opus_ready(void) {
     opusFrame = srate / 50; /* 20 ms */
     HAL_INFO("media", "MP4 audio: Opus %u Hz, %d kbps\n", srate, OPUS_KBPS);
     return 1;
+}
+
+/* Called with the audio threads stopped: the next start may use another rate */
+static void mp4_opus_reset(void) {
+    if (opusEnc && opus_destroy_fn) opus_destroy_fn(opusEnc);
+    opusEnc = NULL;
+    opusPos = 0;
+    opusTried = 0;
+}
+
+static void media_mp4_config(void) {
+    mp4_set_config(app_config.mp4_width, app_config.mp4_height, app_config.mp4_fps,
+        !(app_config.audio_enable && app_config.mp4_audio) ? HAL_AUDCODEC_UNSPEC :
+            mp4_opus_ready() ? MP4_ACODEC_OPUS : HAL_AUDCODEC_MP3,
+        !(app_config.audio_enable && app_config.mp4_audio) ? 0 :
+            mp4_opus_ready() ? OPUS_KBPS : app_config.audio_bitrate,
+        1, app_config.audio_srate);
 }
 
 static void mp4_opus_feed(const short *pcm, unsigned int samples) {
@@ -573,6 +592,7 @@ void media_audio_disable(void) {
     pthread_join(audPid, NULL);
     ringbuf_destroy(&audRing);
     shine_close(mp3Enc);
+    mp4_opus_reset();
 
     switch (plat) {
 #if defined(__ARM_PCS_VFP)
@@ -695,6 +715,12 @@ int media_audio_enable(void) {
             HAL_DANGER("media", "Can't set stack size %zu\n", stacksize);
         pthread_attr_destroy(&thread_attr);
     }
+
+    /* A restart through /api/audio can change the rate: the MP4 header has
+       to describe the codec and rate now in use */
+    pthread_mutex_lock(&mp4Mtx);
+    media_mp4_config();
+    pthread_mutex_unlock(&mp4Mtx);
 
     return ret;
 }
@@ -869,12 +895,7 @@ int media_mp4_enable(void) {
                 index, ret, errstr(ret));
         }
 
-        mp4_set_config(app_config.mp4_width, app_config.mp4_height, app_config.mp4_fps,
-            !(app_config.audio_enable && app_config.mp4_audio) ? HAL_AUDCODEC_UNSPEC :
-                mp4_opus_ready() ? MP4_ACODEC_OPUS : HAL_AUDCODEC_MP3,
-            !(app_config.audio_enable && app_config.mp4_audio) ? 0 :
-                mp4_opus_ready() ? OPUS_KBPS : app_config.audio_bitrate,
-            1, app_config.audio_srate);
+        media_mp4_config();
     }
 
     if (ret = bind_channel(index, app_config.mp4_fps, 0))

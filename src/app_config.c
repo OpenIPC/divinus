@@ -512,9 +512,10 @@ enum ConfigError app_config_parse(void) {
     }
 
     parse_bool(&ini, "mp4", "enable", &app_config.mp4_enable);
+    /* Read either way, so it survives saving with MP4 off; MP3 from the
+       built-in encoder is rejected by strict browser decoders */
+    parse_bool(&ini, "mp4", "audio", &app_config.mp4_audio);
     if (app_config.mp4_enable) {
-        /* MP3 from the built-in encoder is rejected by strict browser decoders */
-        parse_bool(&ini, "mp4", "audio", &app_config.mp4_audio);
         {
             const char *possible_values[] = {"H.264", "H.265", "H264", "H265", "AVC", "HEVC"};
             const int count = sizeof(possible_values) / sizeof(const char *);

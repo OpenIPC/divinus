@@ -19,7 +19,8 @@ uint16_t buf_sps_len = 0;
 char buf_vps[128];
 uint16_t buf_vps_len = 0;
 struct BitBuf buf_aud;
-#define MP4_AUD_MAX 16
+/* Room for the audio between two slices down to 1 fps (Opus: 50 packets/s) */
+#define MP4_AUD_MAX 64
 static uint32_t aud_frm_size[MP4_AUD_MAX], aud_frm_samp[MP4_AUD_MAX], aud_frm_cnt;
 struct BitBuf buf_header;
 struct BitBuf buf_mdat;
@@ -117,7 +118,7 @@ enum BufError mp4_set_slice(const char *nal_data, const uint32_t nal_len,
     /* One MP4 sample per MPEG audio frame: decoders that validate packet
      * lengths reject several frames glued into a single sample. */
     struct SampleInfo samples_info[1 + MP4_AUD_MAX];
-    uint32_t aud_cnt = 0, aud_len = 0, aud_dur = 0;
+    uint32_t aud_cnt = 0, aud_len = 0, aud_dur = 0, aud_keep = 0, aud_keep_from = 0;
     memset(samples_info, 0, sizeof(samples_info));
     samples_info[0].size = nal_len + 4; // add size of sample
     samples_info[0].duration = vid_duration;
@@ -142,11 +143,12 @@ enum BufError mp4_set_slice(const char *nal_data, const uint32_t nal_len,
             {0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160}};
         static const uint16_t rates[3] = {44100, 48000, 32000};
         const unsigned char *a = (const unsigned char*)buf_aud.buf;
+        char resync = 0;
         while (aud_cnt < MP4_AUD_MAX && aud_len + 4 <= buf_aud.offset) {
             const unsigned char *h = a + aud_len;
-            if (h[0] != 0xFF || (h[1] & 0xE6) != 0xE2) break; // Layer III sync
+            if (h[0] != 0xFF || (h[1] & 0xE6) != 0xE2) { resync = 1; break; } // Layer III sync
             unsigned ver = (h[1] >> 3) & 3, bi = h[2] >> 4, ri = (h[2] >> 2) & 3;
-            if (ver == 1 || bi == 0 || bi == 15 || ri == 3) break;
+            if (ver == 1 || bi == 0 || bi == 15 || ri == 3) { resync = 1; break; }
             unsigned lsf = ver != 3, rate = rates[ri] >> (ver == 3 ? 0 : ver == 2 ? 1 : 2);
             unsigned spf = lsf ? 576 : 1152;
             unsigned len = spf / 8 * kbps[lsf][bi] * 1000 / rate + ((h[2] >> 1) & 1);
@@ -157,6 +159,15 @@ enum BufError mp4_set_slice(const char *nal_data, const uint32_t nal_len,
             aud_len += len;
             aud_cnt++;
         }
+        /* The encoder's chunks do not follow frame boundaries (padded frames
+         * vary in length): a frame cut off at the end completes in the next
+         * slice. After bytes that are not a frame, skip to the next sync word. */
+        uint32_t from = aud_len + resync;
+        while (from + 1 < buf_aud.offset &&
+            (a[from] != 0xFF || (a[from + 1] & 0xE6) != 0xE2))
+            from++;
+        if (from < buf_aud.offset) aud_keep = buf_aud.offset - from;
+        aud_keep_from = from;
     }
     /* Each track keeps its own clock; sharing one made every video frame
      * inherit the length of the audio chunk muxed with it. */
@@ -174,8 +185,9 @@ enum BufError mp4_set_slice(const char *nal_data, const uint32_t nal_len,
         buf_aud.buf, aud_len);
     chk_err;
 
-    /* Anything that is not a whole frame is unusable: drop it and resync. */
-    buf_aud.offset = 0;
+    if (aud_keep)
+        memmove(buf_aud.buf, buf_aud.buf + aud_keep_from, aud_keep);
+    buf_aud.offset = aud_keep;
     aud_frm_cnt = 0;
 
     return BUF_OK;
@@ -198,7 +210,8 @@ enum BufError mp4_ingest_audio(const char *data, const uint32_t len) {
     /* Audio is only drained when a slice is muxed; with no client attached it
      * would pile up and the next fragment would jump the timeline by minutes. */
     if (aud_bitrate == 0) return BUF_OK;
-    if (buf_aud.offset + len > (uint32_t)aud_bitrate * 1000 / 8 / 4)
+    /* Two seconds: more than the gap between slices at the lowest frame rate */
+    if (buf_aud.offset + len > (uint32_t)aud_bitrate * 1000 / 8 * 2)
         buf_aud.offset = 0;
     err = put(&buf_aud, data, len);
     chk_err;
