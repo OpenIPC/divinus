@@ -315,6 +315,156 @@ int i3_channel_grayscale(char enable)
     return ret;
 }
 
+/*
+ * On-screen display through the vendor MI_OSD "widget" API (signatures recovered
+ * from libmi.so). Bitmap widgets need the hardware graphics plane, which the
+ * library keeps off (mi.osd.gop.use, also 0 in the stock firmware; forcing it
+ * to 1 or 3 through the property store kills the pipeline at start), so this
+ * uses the software-blended YUV widgets the stock firmware uses:
+ *   MI_OSD_CreateYuvWidget(&handle, viChn, data, size, &position, width, height)
+ *   MI_OSD_UpdateYuvWidget(handle, data, size, &position, width, height)
+ *   MI_OSD_UpdateCanvas(viChn), MI_OSD_DestroyWidget(handle)
+ * The picture is NV12 (Y plane, then interleaved UV at half height) and a Y of
+ * zero marks a transparent pixel. Widgets are attached to a VI channel, so
+ * they show up on the stream encoded from it.
+ */
+#define I3_OSD_NUM 10
+typedef struct { unsigned int x, y; } i3_osd_pos;
+// One widget per region and encoder channel: the main stream, a sub-stream and
+// the snapshot channel come from different VI channels at different sizes.
+static void *i3_osd_widget[I3_OSD_NUM][I3_VENC_CHN_NUM];
+static hal_rect i3_osd_rect[I3_OSD_NUM];
+static char i3_osd_plate[I3_OSD_NUM];
+
+void i3_region_init(void) { memset(i3_osd_widget, 0, sizeof(i3_osd_widget)); }
+
+void i3_region_destroy(char handle)
+{
+    int (*destroy)(void*) = dlsym(i3.handle, "MI_OSD_DestroyWidget");
+    int (*canvas)(int) = dlsym(i3.handle, "MI_OSD_UpdateCanvas");
+    if (handle < 0 || handle >= I3_OSD_NUM || !destroy) return;
+    for (char c = 0; c < I3_VENC_CHN_NUM; c++) {
+        if (!i3_osd_widget[handle][c]) continue;
+        destroy(i3_osd_widget[handle][c]);
+        i3_osd_widget[handle][c] = NULL;
+        if (canvas) canvas(i3_vi_of[c]);
+    }
+}
+
+// An encoder channel is going away: its widgets belong to the VI channel it
+// was fed from, which the next user of the index may not share.
+static void i3_region_forget(char index)
+{
+    int (*destroy)(void*) = dlsym(i3.handle, "MI_OSD_DestroyWidget");
+    int (*canvas)(int) = dlsym(i3.handle, "MI_OSD_UpdateCanvas");
+    char any = 0;
+    for (char h = 0; h < I3_OSD_NUM; h++) {
+        if (!i3_osd_widget[h][index]) continue;
+        if (destroy) destroy(i3_osd_widget[h][index]);
+        i3_osd_widget[h][index] = NULL;
+        any = 1;
+    }
+    if (any && canvas) canvas(i3_vi_of[index]);
+}
+
+void i3_region_deinit(void)
+{
+    for (char i = 0; i < I3_OSD_NUM; i++) i3_region_destroy(i);
+}
+
+int i3_region_create(char handle, hal_rect rect, short opacity)
+{
+    if (handle < 0 || handle >= I3_OSD_NUM) return EXIT_FAILURE;
+    i3_osd_rect[handle] = rect;
+    i3_osd_plate[handle] = opacity < 255; // translucent: text on a plate
+    return EXIT_SUCCESS;
+}
+
+int i3_region_setbitmap(int handle, hal_bitmap *bitmap)
+{
+    int (*create)(void**, int, void*, unsigned int, i3_osd_pos*, unsigned int, unsigned int) =
+        dlsym(i3.handle, "MI_OSD_CreateYuvWidget");
+    int (*update)(void*, void*, unsigned int, i3_osd_pos*, unsigned int, unsigned int) =
+        dlsym(i3.handle, "MI_OSD_UpdateYuvWidget");
+    int (*canvas)(int) = dlsym(i3.handle, "MI_OSD_UpdateCanvas");
+    if (handle < 0 || handle >= I3_OSD_NUM || !create || !update || !bitmap->data)
+        return EXIT_FAILURE;
+    if (!i3_chn_dim[0].width || !i3_chn_dim[0].height) return EXIT_FAILURE;
+
+    const unsigned short *src = bitmap->data;
+    unsigned int sw = bitmap->dim.width, sh = bitmap->dim.height;
+    int ret = EXIT_SUCCESS;
+
+    for (char c = 0; c < I3_VENC_CHN_NUM; c++) {
+        if (!i3_venc_on[c] || !i3_chn_dim[c].width) continue;
+        // Positions and sizes are given for the main stream; other channels
+        // get the same picture scaled to their frame (16.16 fixed point),
+        // horizontally and vertically on their own, as the scaler does.
+        unsigned int sx = ((unsigned int)i3_chn_dim[c].width << 16) / i3_chn_dim[0].width;
+        unsigned int sy = ((unsigned int)i3_chn_dim[c].height << 16) / i3_chn_dim[0].height;
+        unsigned int tw = MAX(2, (sw * sx) >> 16), th = MAX(2, (sh * sy) >> 16);
+        unsigned int padx = i3_osd_plate[handle] ? MAX(2, (8 * sx) >> 16) : 0;
+        unsigned int pady = i3_osd_plate[handle] ? MAX(2, (8 * sy) >> 16) : 0;
+
+        // ARGB1555 -> NV12 with Y = 0 as the transparent key; even dimensions.
+        // The widgets have no alpha, so the plate behind the text (opacity
+        // below 255) is drawn as a sparse grid of black pixels: one in four
+        // reads as roughly a quarter opacity once scaled and encoded.
+        unsigned int w = (tw + 2 * padx + 1) & ~1, h = (th + 2 * pady + 1) & ~1, size = w * h * 3 / 2;
+        unsigned char *yuv = calloc(1, size);
+        if (!yuv) return EXIT_FAILURE;
+        memset(yuv + w * h, 128, w * h / 2);
+        if (padx)
+            for (unsigned int y = 0; y < h; y += 2)
+                for (unsigned int x = 0; x < w; x += 2)
+                    yuv[y * w + x] = 16;
+        for (unsigned int y = 0; y < th; y++) {
+            unsigned int y0 = ((unsigned long long)y << 16) / sy, y1 = ((unsigned long long)(y + 1) << 16) / sy;
+            if (y1 > sh) y1 = sh;
+            if (y1 <= y0) y1 = y0 + 1;
+            for (unsigned int x = 0; x < tw; x++) {
+                unsigned int x0 = ((unsigned long long)x << 16) / sx, x1 = ((unsigned long long)(x + 1) << 16) / sx;
+                if (x1 > sw) x1 = sw;
+                if (x1 <= x0) x1 = x0 + 1;
+                // Of the source pixels under this one keep the brightest opaque
+                // one, so thin strokes survive scaling down
+                int best = -1, br = 0, bg = 0, bb = 0;
+                for (unsigned int yy = y0; yy < y1 && yy < sh; yy++)
+                    for (unsigned int xx = x0; xx < x1 && xx < sw; xx++) {
+                        unsigned short p = src[yy * sw + xx];
+                        if (!(p & 0x8000)) continue;
+                        int r = (p >> 10 & 31) * 255 / 31, g = (p >> 5 & 31) * 255 / 31, b = (p & 31) * 255 / 31;
+                        int luma = (77 * r + 150 * g + 29 * b) >> 8;
+                        if (luma > best) { best = luma; br = r; bg = g; bb = b; }
+                    }
+                if (best < 0) continue;
+                unsigned int ox = x + padx, oy = y + pady;
+                yuv[oy * w + ox] = best < 16 ? 16 : best;
+                unsigned char *uv = yuv + w * h + (oy / 2) * w + (ox & ~1);
+                uv[0] = ((-43 * br - 85 * bg + 128 * bb) >> 8) + 128;
+                uv[1] = ((128 * br - 107 * bg - 21 * bb) >> 8) + 128;
+            }
+        }
+
+        // The plate grows around the text instead of pushing it away from its place
+        int px0 = (int)((i3_osd_rect[handle].x * sx) >> 16) - (int)padx;
+        int py0 = (int)((i3_osd_rect[handle].y * sy) >> 16) - (int)pady;
+        int maxx = (int)i3_chn_dim[c].width - (int)w, maxy = (int)i3_chn_dim[c].height - (int)h;
+        if (px0 > maxx) px0 = maxx;
+        if (py0 > maxy) py0 = maxy;
+        i3_osd_pos pos = { (px0 < 0 ? 0 : px0) & ~1, (py0 < 0 ? 0 : py0) & ~1 };
+        int cret;
+        if (i3_osd_widget[handle][c])
+            cret = update(i3_osd_widget[handle][c], yuv, size, &pos, w, h);
+        else if ((cret = create(&i3_osd_widget[handle][c], i3_vi_of[c], yuv, size, &pos, w, h)))
+            i3_osd_widget[handle][c] = NULL;
+        if (!cret && canvas) canvas(i3_vi_of[c]);
+        if (cret) ret = cret;
+        free(yuv);
+    }
+    return ret;
+}
+
 int i3_channel_unbind(char index)
 {
     i3_sys_bind source = { I3_SYS_MOD_VI, 0, i3_vi_of[index] };
@@ -439,6 +589,7 @@ int i3_video_destroy(char index)
 
     i3_channel_unbind(index);
     if (i3_venc_on[index]) { i3.vencDestroy(index); i3_venc_on[index] = 0; }
+    i3_region_forget(index);
     i3_vi_of[index] = index;
     pthread_mutex_unlock(&i3_venc_mtx);
 
