@@ -12,6 +12,7 @@ void region_defaults(osd *o, int id) {
     o->outl = DEF_OUTL;
     o->thick = DEF_THICK;
     o->updt = 0;
+    o->anchor = 0;
     strncpy(o->font, DEF_FONT, sizeof(o->font) - 1);
     o->font[sizeof(o->font) - 1] = '\0';
 }

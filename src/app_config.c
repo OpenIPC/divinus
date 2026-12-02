@@ -434,7 +434,7 @@ enum ConfigError app_config_parse(void) {
             {
                 char anchor[16] = {0};
                 sprintf(param, "reg%d_anchor", i);
-                if (parse_param_value(&ini, "osd", param, anchor) == CONFIG_OK)
+                if (parse_param_value_n(&ini, "osd", param, anchor, sizeof(anchor)) == CONFIG_OK)
                     osds[i].anchor = region_anchor_parse(anchor);
             }
             sprintf(param, "reg%d_posx", i);
