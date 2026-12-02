@@ -20,6 +20,8 @@
 #include <sys/ioctl.h>
 
 extern void request_idr();
+extern void request_sub_idr();
+extern rtsp_handle rtspSubHandle;
 
 /******************************************************************************
  *              PRIVATE DEFINITIONS
@@ -355,7 +357,8 @@ static void __method_play(struct connection_item_t *p, rtsp_handle h)
 
     p->con_state = __CON_S_PLAYING;
 
-    request_idr();
+    if (h == rtspSubHandle) request_sub_idr();
+    else request_idr();
 }
 
 static int __method_teardown(struct connection_item_t *p, rtsp_handle h)

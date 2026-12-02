@@ -97,10 +97,13 @@ static void rtsp_pcma_feed(short *pcm, unsigned int samples)
         alaw[fill++] = ulaw ? pcm_to_ulaw((short)(acc / count)) : pcm_to_alaw((short)(acc / count));
         acc = 0; count = 0;
         if (fill == sizeof(alaw)) {
-            if (ulaw)
+            if (ulaw) {
                 rtp_send_pcmu(rtspHandle, alaw, sizeof(alaw));
-            else
+                if (rtspSubHandle) rtp_send_pcmu(rtspSubHandle, alaw, sizeof(alaw));
+            } else {
                 rtp_send_pcma(rtspHandle, alaw, sizeof(alaw));
+                if (rtspSubHandle) rtp_send_pcma(rtspSubHandle, alaw, sizeof(alaw));
+            }
             fill = 0;
         }
     }
@@ -344,6 +347,18 @@ void media_stop(void) {
         udpOn = 0;
     }
     rtmp_close();
+}
+
+/* A client started playing on the sub-stream server */
+void request_sub_idr(void) {
+    pthread_mutex_lock(&chnMtx);
+    if (subIndex >= 0 && chnState[subIndex].enable) switch (plat) {
+#if defined(__ARM_PCS_VFP)
+        case HAL_PLATFORM_I3:  i3_video_request_idr(subIndex); break;
+#endif
+        default: break;
+    }
+    pthread_mutex_unlock(&chnMtx);
 }
 
 void request_idr(void) {
@@ -784,6 +799,8 @@ int media_mp4_disable(void) {
         if (!chnState[i].enable) continue;
         if (chnState[i].payload != HAL_VIDCODEC_H264 &&
             chnState[i].payload != HAL_VIDCODEC_H265) continue;
+        /* The sub-stream has its own settings and keeps running */
+        if (i == subIndex) continue;
 
         if (ret = unbind_channel(i, 1))
             HAL_ERROR("media", "Unbinding channel %d failed with %#x!\n%s\n",
@@ -1140,8 +1157,7 @@ int sdk_start(void) {
     if (app_config.mp4_enable && (ret = media_mp4_enable()))
         HAL_ERROR("media", "MP4 initialization failed with %#x!\n", ret);
 
-    if (app_config.sub_enable && app_config.mp4_enable && app_config.rtsp_enable &&
-        (ret = media_sub_enable()))
+    if (rtspSubHandle && (ret = media_sub_enable()))
         HAL_WARNING("media", "Sub-stream is not available\n");
 
     if (app_config.mjpeg_enable && (ret = media_mjpeg_enable()))

@@ -87,13 +87,16 @@ int main(int argc, char *argv[]) {
                 HAL_INFO("rtsp", "Authentication enabled!\n");
             }
         }
-        if (app_config.sub_enable) {
+        /* The sub encoder exists on Infinity3 and needs the main H.264 path */
+        if (app_config.sub_enable && app_config.mp4_enable && plat == HAL_PLATFORM_I3) {
             rtspSubHandle = rtsp_create(RTSP_MAXIMUM_CONNECTIONS, app_config.sub_rtsp_port, 1);
             if (rtspSubHandle && app_config.rtsp_enable_auth &&
                 !EMPTY(app_config.rtsp_auth_user) && !EMPTY(app_config.rtsp_auth_pass))
                 rtsp_configure_auth(rtspSubHandle, app_config.rtsp_auth_user, app_config.rtsp_auth_pass);
             if (rtspSubHandle)
                 HAL_INFO("rtsp", "Sub-stream server started on port %d\n", app_config.sub_rtsp_port);
+            else
+                HAL_WARNING("rtsp", "Sub-stream server could not start on port %d\n", app_config.sub_rtsp_port);
         }
     }
 

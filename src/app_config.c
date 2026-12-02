@@ -432,7 +432,7 @@ enum ConfigError app_config_parse(void) {
     parse_bool(&ini, "sub", "enable", &app_config.sub_enable);
     parse_int(&ini, "sub", "width", 160, INT_MAX, &app_config.sub_width);
     parse_int(&ini, "sub", "height", 120, INT_MAX, &app_config.sub_height);
-    parse_int(&ini, "sub", "gop", 1, INT_MAX, &app_config.sub_gop);
+    parse_int(&ini, "sub", "gop", 1, UCHAR_MAX, &app_config.sub_gop);
     parse_int(&ini, "sub", "bitrate", 32, INT_MAX, &app_config.sub_bitrate);
     parse_int(&ini, "sub", "rtsp_port", 1, USHRT_MAX, &app_config.sub_rtsp_port);
 

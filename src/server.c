@@ -1636,10 +1636,12 @@ void respond_request(http_request_t *req) {
                     app_config.sub_height = h;
                     continue;
                 }
-                else if (EQUALS(key, "gop")) { field = &app_config.sub_gop; max = 300; }
+                else if (EQUALS(key, "gop")) { field = &app_config.sub_gop; max = UCHAR_MAX; }
                 else if (EQUALS(key, "bitrate")) { field = &app_config.sub_bitrate; min = 32; max = 8192; }
                 else if (EQUALS(key, "rtsp_port")) { field = &app_config.sub_rtsp_port; max = USHRT_MAX; }
                 if (!field || result < min || result > max) continue;
+                if (field == &app_config.sub_rtsp_port &&
+                    (result == app_config.rtsp_port || result == app_config.web_port)) continue;
                 if (*field != result) changed = 1;
                 *field = result;
             }
