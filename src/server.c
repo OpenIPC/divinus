@@ -1643,7 +1643,10 @@ void respond_request(http_request_t *req) {
                     snprintf(timefmt, sizeof(timefmt), "%.32s", value);
                 } else if (EQUALS(key, "ts")) {
                     long long result = strtoll(value, &remain, 10);
-                    if (remain == value) continue;
+                    /* Whole number only, and one that fits time_t (32 bits on
+                       some targets). */
+                    if (remain == value || *remain || (time_t)result != result)
+                        continue;
                     t.tv_sec = result;
                     t.tv_nsec = 0;
                     clock_settime(CLOCK_REALTIME, &t);
