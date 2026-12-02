@@ -114,6 +114,8 @@ int app_config_save(void) {
         fprintf(file, "  lamp: %s\n", lamp);
     }
     fprintf(file, "  adc_threshold: %d\n", app_config.adc_threshold);
+    fprintf(file, "  exposure_night: %u\n", app_config.exposure_night);
+    fprintf(file, "  exposure_day: %u\n", app_config.exposure_day);
 
     fprintf(file, "isp:\n");
     fprintf(file, "  mirror: %s\n", app_config.mirror ? "true" : "false");
@@ -291,6 +293,8 @@ enum ConfigError app_config_parse(void) {
     app_config.adc_device[0] = 0;
     app_config.night_lamp = HAL_LIGHT_IR;
     app_config.adc_threshold = 128;
+    app_config.exposure_night = 0;
+    app_config.exposure_day = 0;
 
     struct IniConfig ini;
     memset(&ini, 0, sizeof(struct IniConfig));
@@ -354,7 +358,7 @@ enum ConfigError app_config_parse(void) {
 
     err =
         parse_bool(&ini, "night_mode", "enable", &app_config.night_mode_enable);
-    #define PIN_MAX 95
+    #define PIN_MAX 127 /* Infinity3 has GPIOs up to 109 (IR-cut on 96/97) */
     if (app_config.night_mode_enable) {
         {
             int pin;
@@ -404,6 +408,13 @@ enum ConfigError app_config_parse(void) {
             &ini, "night_mode", "adc_threshold", INT_MIN, INT_MAX,
             &app_config.adc_threshold);
     }
+    // Read even when disabled, so enabling through the API can use them
+    parse_int(
+        &ini, "night_mode", "exposure_night", 0, 100000,
+        &app_config.exposure_night);
+    parse_int(
+        &ini, "night_mode", "exposure_day", 0, 100000,
+        &app_config.exposure_day);
 
     err = parse_bool(&ini, "isp", "mirror", &app_config.mirror);
     if (err != CONFIG_OK)
