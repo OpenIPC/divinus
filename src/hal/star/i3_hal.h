@@ -21,26 +21,16 @@ extern int (*i3_aud_cb)(hal_audframe*);
 extern int (*i3_vid_cb)(char, hal_vidstream*);
 
 void i3_hal_deinit(void);
-void i3_property_set(const char *name, const char *value);
 int i3_hal_init(void);
 
 void i3_audio_deinit(void);
 int i3_audio_init(int samplerate, int gain);
 void *i3_audio_thread(void);
-int i3_region_create(char handle, hal_rect rect, short opacity);
-void i3_region_deinit(void);
-void i3_region_destroy(char handle);
-void i3_region_init(void);
-int i3_region_setbitmap(int handle, hal_bitmap *bitmap);
-int i3_speaker_write(const short *pcm, unsigned int samples);
-int i3_speaker_volume(int volume);
 
 int i3_channel_bind(char index, char framerate);
 int i3_channel_create(char index, short width, short height, char jpeg);
 int i3_channel_grayscale(char enable);
 int i3_channel_unbind(char index);
-int i3_exposure_info(unsigned int *sensorGain, unsigned int *ispGain,
-    unsigned int *shutterUs, unsigned int *avgY, int *bv);
 
 int i3_config_load(char *path);
 
