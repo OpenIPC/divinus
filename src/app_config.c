@@ -354,7 +354,7 @@ enum ConfigError app_config_parse(void) {
 
     err =
         parse_bool(&ini, "night_mode", "enable", &app_config.night_mode_enable);
-    #define PIN_MAX 95
+    #define PIN_MAX 127 /* Infinity3 has GPIOs up to 109 (IR-cut on 96/97) */
     if (app_config.night_mode_enable) {
         {
             int pin;
