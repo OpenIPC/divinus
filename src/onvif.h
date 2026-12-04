@@ -20,6 +20,7 @@ bool onvif_validate_soap_auth(const char *soap_data);
 void onvif_respond_capabilities(char *response, int *respLen);
 void onvif_respond_deviceinfo(char *response, int *respLen);
 void onvif_respond_mediaprofiles(char *response, int *respLen);
+void onvif_respond_not_implemented(char *response, int *respLen, bool service);
 void onvif_respond_snapshot(char *response, int *respLen);
 void onvif_respond_stream(char *response, int *respLen);
 void onvif_respond_systemtime(char *response, int *respLen);

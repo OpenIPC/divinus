@@ -10,6 +10,8 @@ IMPORT_STR(.rodata, "../res/onvif/mediaprofile.xml", mediaprofilexml);
 extern const char mediaprofilexml[];
 IMPORT_STR(.rodata, "../res/onvif/mediaprofiles.xml", mediaprofilesxml);
 extern const char mediaprofilesxml[];
+IMPORT_STR(.rodata, "../res/onvif/notimplemented.xml", notimplementedxml);
+extern const char notimplementedxml[];
 IMPORT_STR(.rodata, "../res/onvif/snapshot.xml", snapshotxml);
 extern const char snapshotxml[];
 IMPORT_STR(.rodata, "../res/onvif/stream.xml", streamxml);
@@ -18,6 +20,11 @@ IMPORT_STR(.rodata, "../res/onvif/systemtime.xml", systemtimexml);
 extern const char systemtimexml[];
 IMPORT_STR(.rodata, "../res/onvif/videosources.xml", videosourcesxml);
 extern const char videosourcesxml[];
+
+const char onvifnotimpl[] = "HTTP/1.1 500 Internal Server Error\r\n" \
+                           "Content-Type: application/soap+xml; charset=utf-8\r\n" \
+                           "Connection: close\r\n" \
+                           "\r\n";
 
 const char onvifgood[] = "HTTP/1.1 200 OK\r\n" \
                          "Content-Type: application/soap+xml; charset=utf-8\r\n" \
@@ -358,6 +365,23 @@ void onvif_respond_mediaprofiles(char *response, int *respLen) {
     *respLen += snprintf(response + headerLen, maxLen - headerLen,
         mediaprofilesxml,
         profile);
+}
+
+/* The ONVIF generic fault for an operation this device does not offer, so
+   that a client learns it as a SOAP fault and not as a page it cannot parse;
+   for a service the device does not have at all, with ter:NoSuchService */
+void onvif_respond_not_implemented(char *response, int *respLen, bool service) {
+    if (!response || !respLen) return;
+
+    int maxLen = *respLen;
+    *respLen = snprintf(response, maxLen, "%s", onvifnotimpl);
+    if (*respLen < maxLen)
+        *respLen += snprintf(response + *respLen, maxLen - *respLen, notimplementedxml,
+            service ? "" :
+            "\n          <SOAP-ENV:Subcode>"
+            "\n            <SOAP-ENV:Value>ter:NoSuchService</SOAP-ENV:Value>"
+            "\n          </SOAP-ENV:Subcode>");
+    if (*respLen >= maxLen) *respLen = maxLen - 1;
 }
 
 void onvif_respond_snapshot(char *response, int *respLen) {
