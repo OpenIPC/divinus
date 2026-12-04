@@ -686,6 +686,10 @@ void respond_request(http_request_t *req) {
                 onvif_respond_deviceinfo((char*)response, &respLen);
                 send_and_close(req->clntFd, response, respLen);
                 return;
+            } else if (EQUALS(action, "GetNetworkInterfaces")) {
+                onvif_respond_networkinterfaces((char*)response, &respLen);
+                send_and_close(req->clntFd, response, respLen);
+                return;
             } else if (EQUALS(action, "GetSystemDateAndTime")) {
                 onvif_respond_systemtime((char*)response, &respLen);
                 send_and_close(req->clntFd, response, respLen);
