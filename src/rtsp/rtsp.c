@@ -549,6 +549,11 @@ static int __connection_reset(void *v)
         DBG("force connection to close\n");
     }
 
+    /* Three descriptors, each closed exactly once: the two stdio streams
+       own their own dup() of the socket (see __connection_list_add), and
+       client_fd owns the socket itself. Closing one descriptor through
+       several owners would close a number that another thread may already
+       have been given again -- someone else's socket or device. */
     FCLOSE(p->fp_tcp_read);
     FCLOSE(p->fp_tcp_write);
     CLOSE(p->client_fd);
@@ -580,17 +585,20 @@ static int __connection_reset(void *v)
     return SUCCESS;
 }
 
+/* Takes ownership of fd in every outcome: on success it belongs to the
+   connection, on failure it is closed here (the caller must not close it). */
     static inline int
 __connection_list_add(bufpool_handle con_pool, struct list_head_t *head, int fd, struct sockaddr_in addr)
 {
-    DASSERT(head, return FAILURE);
+    DASSERT(head, ({ close(fd); return FAILURE; }));
     DASSERT(fd > 0, return FAILURE);
 
     struct connection_item_t *p = NULL;
 
-    /* Every failure from here on leaves fd closed: a full pool closes it here,
-       and a failed fdopen below through __connection_reset. The caller must
-       not close it again -- by then the number may be another thread's. */
+    /* Every failure from here on leaves fd closed: a full pool closes it here;
+       once the slot owns it, a failed dup, fdopen or allocation below hands
+       the slot back, and its reset closes it. The caller must not close it
+       again -- by then the number may be another thread's. */
     ASSERT(bufpool_get_free(con_pool, &p) == SUCCESS, ({ close(fd); return FAILURE; }));
 
     DASSERT(p, ({ close(fd); return FAILURE; }));
@@ -598,18 +606,38 @@ __connection_list_add(bufpool_handle con_pool, struct list_head_t *head, int fd,
     DBG("previous fd=%d\n", p->client_fd);
 
     p->addr=addr;
-    p->client_fd=fd;
+    p->client_fd=fd;        /* from here on the slot owns the socket */
 
-    ASSERT((p->fp_tcp_read = fdopen(fd, "r")), goto error);
-    ASSERT((p->fp_tcp_write = fdopen(fd, "w")), goto error);
+    /* each stream gets its own descriptor, so that fclose() closes only
+       that one and never the socket client_fd still owns */
+    {
+        int rfd = dup(fd);
+        ASSERT(rfd >= 0, goto error);
+        if (!(p->fp_tcp_read = fdopen(rfd, "r"))) {
+            ERR("fdopen(r): %s\n", strerror(errno));
+            close(rfd);
+            goto error;
+        }
+        int wfd = dup(fd);
+        ASSERT(wfd >= 0, goto error);
+        if (!(p->fp_tcp_write = fdopen(wfd, "w"))) {
+            ERR("fdopen(w): %s\n", strerror(errno));
+            close(wfd);
+            goto error;
+        }
+    }
 
     p->tx_len = 0;
     if (!p->tx_buf) p->tx_buf = malloc(RTSP_TX_BATCH);
+    ASSERT(p->tx_buf, goto error);
     p->con_state = __CON_S_INIT;
 
     return list_add(head, &(p->list_entry));
 error:
-    __connection_reset(&p->list_entry);
+    /* hand the slot back: the last reference resets it (streams and
+       client_fd closed once each) and returns it to the free list */
+    p->con_state = __CON_S_DISCONNECTED;
+    ASSERT(bufpool_detach(con_pool, p) == SUCCESS, ERR("connection detach failed\n"));
     return FAILURE;
 }
 
