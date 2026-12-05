@@ -585,7 +585,10 @@ void onvif_respond_networkinterfaces(char *response, int *respLen) {
     if (!response || !respLen) return;
 
     OnvifNetIf netifs[ONVIF_NETIF_MAX];
-    char body[4096];
+    /* On the heap: the server thread's stack may be as small as 16 KiB and
+       already holds the response */
+    const int bodySize = 4096;
+    char *body = malloc(bodySize);
     int count = 0;
 
     struct ifaddrs *ifaddr;
@@ -595,7 +598,9 @@ void onvif_respond_networkinterfaces(char *response, int *respLen) {
         count = onvif_collect_netifs(ifaddr, netifs, ONVIF_NETIF_MAX);
         freeifaddrs(ifaddr);
     }
-    if (onvif_netifs_xml(netifs, count, body, sizeof(body)) < 0)
+    if (!body)
+        HAL_WARNING("onvif", "No memory for the network interfaces!\n");
+    else if (onvif_netifs_xml(netifs, count, body, bodySize) < 0)
         *body = '\0';
 
     int maxLen = *respLen;
@@ -605,7 +610,8 @@ void onvif_respond_networkinterfaces(char *response, int *respLen) {
 
     *respLen += snprintf(response + headerLen, maxLen - headerLen,
         networkinterfacesxml,
-        body);
+        body ? body : "");
+    free(body);
 }
 
 /* The ONVIF generic fault for an operation this device does not offer, so
