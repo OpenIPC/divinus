@@ -686,6 +686,10 @@ void respond_request(http_request_t *req) {
                 onvif_respond_deviceinfo((char*)response, &respLen);
                 send_and_close(req->clntFd, response, respLen);
                 return;
+            } else if (EQUALS(action, "GetNetworkInterfaces")) {
+                onvif_respond_networkinterfaces((char*)response, &respLen);
+                send_and_close(req->clntFd, response, respLen);
+                return;
             } else if (EQUALS(action, "GetSystemDateAndTime")) {
                 onvif_respond_systemtime((char*)response, &respLen);
                 send_and_close(req->clntFd, response, respLen);
@@ -713,7 +717,11 @@ void respond_request(http_request_t *req) {
 
         if (!EMPTY(action))
             HAL_WARNING("server", "Unknown ONVIF request: %s->%s\n", path, action);
-        send_http_error(req->clntFd, 501);
+        /* An operation of a service this device has, or a service it does
+           not have at all */
+        onvif_respond_not_implemented((char*)response, &respLen,
+            EQUALS(path, "device_service") || EQUALS(path, "media_service"));
+        send_and_close(req->clntFd, response, respLen);
         return;
     }
 

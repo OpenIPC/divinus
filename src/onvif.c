@@ -1,5 +1,11 @@
 #include "onvif.h"
 
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <net/if_arp.h>
+#include <netpacket/packet.h>
+#include <sys/ioctl.h>
+
 IMPORT_STR(.rodata, "../res/onvif/capabilities.xml", capabilitiesxml);
 extern const char capabilitiesxml[];
 IMPORT_STR(.rodata, "../res/onvif/deviceinfo.xml", deviceinfoxml);
@@ -10,6 +16,10 @@ IMPORT_STR(.rodata, "../res/onvif/mediaprofile.xml", mediaprofilexml);
 extern const char mediaprofilexml[];
 IMPORT_STR(.rodata, "../res/onvif/mediaprofiles.xml", mediaprofilesxml);
 extern const char mediaprofilesxml[];
+IMPORT_STR(.rodata, "../res/onvif/networkinterfaces.xml", networkinterfacesxml);
+extern const char networkinterfacesxml[];
+IMPORT_STR(.rodata, "../res/onvif/notimplemented.xml", notimplementedxml);
+extern const char notimplementedxml[];
 IMPORT_STR(.rodata, "../res/onvif/snapshot.xml", snapshotxml);
 extern const char snapshotxml[];
 IMPORT_STR(.rodata, "../res/onvif/stream.xml", streamxml);
@@ -18,6 +28,18 @@ IMPORT_STR(.rodata, "../res/onvif/systemtime.xml", systemtimexml);
 extern const char systemtimexml[];
 IMPORT_STR(.rodata, "../res/onvif/videosources.xml", videosourcesxml);
 extern const char videosourcesxml[];
+
+const char onvifnotimpl[] = "HTTP/1.1 500 Internal Server Error\r\n" \
+                           "Content-Type: application/soap+xml; charset=utf-8\r\n" \
+                           "Connection: close\r\n" \
+                           "\r\n";
+
+/* Where GetNetworkInterfaces looks: ifupdown starts udhcpc with this pid
+   file for an interface it configures by DHCP; a physical interface has a
+   device link in sysfs. Variables so that a test can point them elsewhere. */
+const char *onvif_dhcp_pidfile = "/var/run/udhcpc.%s.pid";
+const char *onvif_proc_root = "/proc";
+const char *onvif_sysfs_net = "/sys/class/net";
 
 const char onvifgood[] = "HTTP/1.1 200 OK\r\n" \
                          "Content-Type: application/soap+xml; charset=utf-8\r\n" \
@@ -358,6 +380,257 @@ void onvif_respond_mediaprofiles(char *response, int *respLen) {
     *respLen += snprintf(response + headerLen, maxLen - headerLen,
         mediaprofilesxml,
         profile);
+}
+
+static bool netif_name_ok(const char *name) {
+    if (!*name) return false;
+    for (const char *c = name; *c; c++)
+        if (!isalnum((unsigned char)*c) && !strchr("._:-", *c))
+            return false;
+    return true;
+}
+
+static OnvifNetIf *netif_slot(OnvifNetIf *netifs, int *count, int max,
+    const char *name) {
+    for (int i = 0; i < *count; i++)
+        if (EQUALS(netifs[i].name, name)) return &netifs[i];
+    if (*count >= max) return NULL;
+    OnvifNetIf *n = &netifs[(*count)++];
+    memset(n, 0, sizeof(*n));
+    strncpy(n->name, name, sizeof(n->name) - 1);
+    return n;
+}
+
+/* A virtual interface (bridge, tap, VPN, ...) has no device link and may
+   come and go or change its address; without sysfs nothing is left out */
+static bool netif_physical(const char *name) {
+    char path[128];
+    if (access(onvif_sysfs_net, F_OK)) return true;
+    snprintf(path, sizeof(path), "%s/%s/device", onvif_sysfs_net, name);
+    return !access(path, F_OK);
+}
+
+static int read_file(const char *path, char *buf, int size) {
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    int len = fread(buf, 1, size - 1, f);
+    fclose(f);
+    if (len < 0) len = 0;
+    buf[len] = '\0';
+    return len;
+}
+
+/* Whether a DHCP client is running for the interface right now: the pid file
+   names a live udhcpc whose arguments are for this interface. A stale pid
+   file, a stopped client or a static configuration all answer no. */
+static bool netif_dhcp_running(const char *name) {
+    char path[128], buf[512];
+    snprintf(path, sizeof(path), onvif_dhcp_pidfile, name);
+    if (read_file(path, buf, sizeof(buf)) <= 0) return false;
+    int pid = atoi(buf);
+    if (pid <= 0) return false;
+
+    snprintf(path, sizeof(path), "%s/%d/comm", onvif_proc_root, pid);
+    if (read_file(path, buf, sizeof(buf)) <= 0) return false;
+    buf[strcspn(buf, "\n")] = '\0';
+    if (!EQUALS(buf, "udhcpc")) return false;
+
+    snprintf(path, sizeof(path), "%s/%d/cmdline", onvif_proc_root, pid);
+    int len = read_file(path, buf, sizeof(buf));
+    char want[IFNAMSIZ + 16];
+    for (int i = 0; i < len; i += (int)strlen(buf + i) + 1) {
+        int end = i + (int)strlen(buf + i) + 1;
+        const char *arg = buf + i, *next = end < len ? buf + end : "";
+        if ((EQUALS(arg, "-i") || EQUALS(arg, "--interface")) && EQUALS(next, name))
+            return true;
+        snprintf(want, sizeof(want), "-i%s", name);
+        if (EQUALS(arg, want)) return true;
+        snprintf(want, sizeof(want), "--interface=%s", name);
+        if (EQUALS(arg, want)) return true;
+    }
+    return false;
+}
+
+/* The physical interfaces with an Ethernet-type hardware address (wired or
+   Wi-Fi), loopback excluded, in interface index order, at most `max` */
+int onvif_collect_netifs(struct ifaddrs *list, OnvifNetIf *netifs, int max) {
+    /* Room for interfaces that turn out to be left out, so that they cannot
+       crowd out the ones that are reported */
+    OnvifNetIf found[16];
+    bool hasMac[16] = {0};
+    int count = 0;
+
+    for (struct ifaddrs *ifa = list; ifa; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_name || !ifa->ifa_addr) continue;
+        if (ifa->ifa_flags & IFF_LOOPBACK) continue;
+        if (!netif_name_ok(ifa->ifa_name)) continue;
+        int family = ifa->ifa_addr->sa_family;
+        if (family != AF_PACKET && family != AF_INET) continue;
+        if (family == AF_PACKET &&
+            ((struct sockaddr_ll *)ifa->ifa_addr)->sll_hatype != ARPHRD_ETHER) continue;
+        /* Before taking a slot, so that virtual interfaces cannot fill the
+           table ahead of a physical one */
+        if (!netif_physical(ifa->ifa_name)) continue;
+
+        OnvifNetIf *n = netif_slot(found, &count, sizeof(found) / sizeof(*found),
+            ifa->ifa_name);
+        if (!n) continue;
+        n->enabled = ifa->ifa_flags & IFF_UP;
+
+        if (family == AF_PACKET) {
+            struct sockaddr_ll *ll = (struct sockaddr_ll *)ifa->ifa_addr;
+            if (ll->sll_halen == 6) {
+                memcpy(n->mac, ll->sll_addr, 6);
+                hasMac[n - found] = true;
+            }
+            n->index = ll->sll_ifindex;
+        } else if (!*n->ipaddr) {
+            struct sockaddr_in *addr = (struct sockaddr_in *)ifa->ifa_addr;
+            inet_ntop(AF_INET, &addr->sin_addr, n->ipaddr, sizeof(n->ipaddr));
+            if (ifa->ifa_netmask) {
+                uint32_t mask = ntohl(((struct sockaddr_in *)ifa->ifa_netmask)->sin_addr.s_addr);
+                while (mask & 0x80000000) { n->prefix++; mask <<= 1; }
+            }
+        }
+    }
+
+    /* Hardware address and MTU from the interface itself: for a C library
+       whose list has no AF_PACKET entries, and for the MTU it never has */
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    int kept = 0;
+    for (int i = 0; i < count; i++) {
+        OnvifNetIf *n = &found[i];
+        if (fd >= 0) {
+            struct ifreq ifr;
+            memset(&ifr, 0, sizeof(ifr));
+            strncpy(ifr.ifr_name, n->name, sizeof(ifr.ifr_name) - 1);
+            if (!hasMac[i] && !ioctl(fd, SIOCGIFHWADDR, &ifr) &&
+                ifr.ifr_hwaddr.sa_family == ARPHRD_ETHER) {
+                memcpy(n->mac, ifr.ifr_hwaddr.sa_data, 6);
+                hasMac[i] = true;
+            }
+            if (!ioctl(fd, SIOCGIFMTU, &ifr))
+                n->mtu = ifr.ifr_mtu;
+        }
+        static const unsigned char none[6] = {0};
+        if (!hasMac[i] || !memcmp(n->mac, none, 6)) continue;
+        if (!n->index) n->index = if_nametoindex(n->name);
+        n->dhcp = netif_dhcp_running(n->name);
+
+        /* Insert by interface index; equal or unknown indexes keep list order */
+        int at = kept;
+        while (at > 0 && n->index && (!netifs[at - 1].index ||
+            netifs[at - 1].index > n->index)) at--;
+        if (at >= max) continue;
+        if (kept == max) kept--;
+        memmove(&netifs[at + 1], &netifs[at], (kept - at) * sizeof(*netifs));
+        netifs[at] = *n;
+        kept++;
+    }
+    if (fd >= 0) close(fd);
+
+    return kept;
+}
+
+/* The NetworkInterfaces elements of a GetNetworkInterfacesResponse; -1 if
+   they do not fit. IPv4 is reported only when its source is known, i.e. while
+   a DHCP client runs for the interface; otherwise the element is left out. */
+int onvif_netifs_xml(const OnvifNetIf *netifs, int count, char *buf, int size) {
+    int len = 0;
+    if (size > 0) *buf = '\0';
+
+    for (int i = 0; i < count; i++) {
+        const OnvifNetIf *n = &netifs[i];
+        char mtu[48] = "", addr[192] = "", ipv4[384] = "";
+
+        if (n->mtu > 0)
+            snprintf(mtu, sizeof(mtu), "\n          <tt:MTU>%d</tt:MTU>", n->mtu);
+        if (n->dhcp && *n->ipaddr)
+            snprintf(addr, sizeof(addr),
+                "\n            <tt:FromDHCP>"
+                "\n              <tt:Address>%s</tt:Address>"
+                "\n              <tt:PrefixLength>%d</tt:PrefixLength>"
+                "\n            </tt:FromDHCP>",
+                n->ipaddr, n->prefix);
+        if (n->dhcp)
+            snprintf(ipv4, sizeof(ipv4),
+                "\n        <tt:IPv4>"
+                "\n          <tt:Enabled>true</tt:Enabled>"
+                "\n          <tt:Config>%s"
+                "\n            <tt:DHCP>true</tt:DHCP>"
+                "\n          </tt:Config>"
+                "\n        </tt:IPv4>",
+                addr);
+
+        int w = snprintf(buf + len, size - len,
+            "\n      <tds:NetworkInterfaces token=\"%s\">"
+            "\n        <tt:Enabled>%s</tt:Enabled>"
+            "\n        <tt:Info>"
+            "\n          <tt:Name>%s</tt:Name>"
+            "\n          <tt:HwAddress>%02x:%02x:%02x:%02x:%02x:%02x</tt:HwAddress>%s"
+            "\n        </tt:Info>%s"
+            "\n      </tds:NetworkInterfaces>",
+            n->name, n->enabled ? "true" : "false", n->name,
+            n->mac[0], n->mac[1], n->mac[2], n->mac[3], n->mac[4], n->mac[5], mtu,
+            ipv4);
+        if (w < 0 || w >= size - len) {
+            if (size > 0) *buf = '\0';
+            return -1;
+        }
+        len += w;
+    }
+
+    return len;
+}
+
+void onvif_respond_networkinterfaces(char *response, int *respLen) {
+    if (!response || !respLen) return;
+
+    OnvifNetIf netifs[ONVIF_NETIF_MAX];
+    /* On the heap: the server thread's stack may be as small as 16 KiB and
+       already holds the response */
+    const int bodySize = 4096;
+    char *body = malloc(bodySize);
+    int count = 0;
+
+    struct ifaddrs *ifaddr;
+    if (getifaddrs(&ifaddr) == -1)
+        HAL_WARNING("onvif", "Failed to get network interfaces!\n");
+    else {
+        count = onvif_collect_netifs(ifaddr, netifs, ONVIF_NETIF_MAX);
+        freeifaddrs(ifaddr);
+    }
+    if (!body)
+        HAL_WARNING("onvif", "No memory for the network interfaces!\n");
+    else if (onvif_netifs_xml(netifs, count, body, bodySize) < 0)
+        *body = '\0';
+
+    int maxLen = *respLen;
+    int headerLen = strlen(onvifgood);
+    memcpy(response, onvifgood, headerLen);
+    *respLen = headerLen;
+
+    *respLen += snprintf(response + headerLen, maxLen - headerLen,
+        networkinterfacesxml,
+        body ? body : "");
+    free(body);
+}
+
+/* The ONVIF generic fault for an operation this device does not offer, so
+   that a client learns it as a SOAP fault and not as a page it cannot parse;
+   for a service the device does not have at all, with ter:NoSuchService */
+void onvif_respond_not_implemented(char *response, int *respLen, bool service) {
+    if (!response || !respLen) return;
+
+    int maxLen = *respLen;
+    *respLen = snprintf(response, maxLen, "%s", onvifnotimpl);
+    if (*respLen < maxLen)
+        *respLen += snprintf(response + *respLen, maxLen - *respLen, notimplementedxml,
+            service ? "" :
+            "\n          <SOAP-ENV:Subcode>"
+            "\n            <SOAP-ENV:Value>ter:NoSuchService</SOAP-ENV:Value>"
+            "\n          </SOAP-ENV:Subcode>");
+    if (*respLen >= maxLen) *respLen = maxLen - 1;
 }
 
 void onvif_respond_snapshot(char *response, int *respLen) {
