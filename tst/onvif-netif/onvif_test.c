@@ -17,7 +17,7 @@ extern const char *onvif_dhcp_pidfile, *onvif_proc_root, *onvif_sysfs_net;
 
 /* A getifaddrs() list built by hand. The names do not exist on the test
    host, so nothing comes from the host's own interfaces. */
-#define MAX_NODES 40
+#define MAX_NODES 64
 static struct ifaddrs nodes[MAX_NODES];
 static struct sockaddr_ll lls[MAX_NODES];
 static struct sockaddr_in ins[MAX_NODES], masks[MAX_NODES];
@@ -213,8 +213,9 @@ int main(void) {
     /* Interfaces that are left out, listed first, do not crowd out one that
        is reported */
     used = 0;
-    static char names[12][IFNAMSIZ];
-    for (int i = 0; i < 12; i++) {
+    /* more of them than the collector's 16-entry table */
+    static char names[20][IFNAMSIZ];
+    for (int i = 0; i < 20; i++) {
         snprintf(names[i], sizeof(names[i]), "tsttap%u", (unsigned)i % 100);
         add_packet(names[i], up, ARPHRD_ETHER, macB, 10 + i);
         add_inet(names[i], up, "10.8.0.2", "255.255.255.0");

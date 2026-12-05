@@ -468,6 +468,9 @@ int onvif_collect_netifs(struct ifaddrs *list, OnvifNetIf *netifs, int max) {
         if (family != AF_PACKET && family != AF_INET) continue;
         if (family == AF_PACKET &&
             ((struct sockaddr_ll *)ifa->ifa_addr)->sll_hatype != ARPHRD_ETHER) continue;
+        /* Before taking a slot, so that virtual interfaces cannot fill the
+           table ahead of a physical one */
+        if (!netif_physical(ifa->ifa_name)) continue;
 
         OnvifNetIf *n = netif_slot(found, &count, sizeof(found) / sizeof(*found),
             ifa->ifa_name);
@@ -497,7 +500,6 @@ int onvif_collect_netifs(struct ifaddrs *list, OnvifNetIf *netifs, int max) {
     int kept = 0;
     for (int i = 0; i < count; i++) {
         OnvifNetIf *n = &found[i];
-        if (!netif_physical(n->name)) continue;
         if (fd >= 0) {
             struct ifreq ifr;
             memset(&ifr, 0, sizeof(ifr));
