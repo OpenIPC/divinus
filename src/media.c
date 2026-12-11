@@ -16,6 +16,77 @@ short pcmSrc[SHINE_MAX_SAMPLES];
 static struct ringbuf audRing;
 static unsigned int audDrops;
 
+/* Opus for the MP4 muxer: browsers decode it reliably, unlike the MP3 from the
+ * built-in encoder. libopus is optional and loaded at run time. */
+#include <dlfcn.h>
+#define MP4_ACODEC_OPUS 0xAD
+#define OPUS_KBPS 32
+static void *opusEnc;
+static int (*opus_encode_fn)(void*, const short*, int, unsigned char*, int);
+static void (*opus_destroy_fn)(void*);
+static short opusPcm[960];
+static unsigned int opusPos, opusFrame;
+static char opusTried;
+
+static char mp4_opus_ready(void) {
+    if (opusTried) return opusEnc != NULL;
+    opusTried = 1;
+    unsigned int srate = app_config.audio_srate;
+    if (srate != 8000 && srate != 12000 && srate != 16000 && srate != 24000 && srate != 48000)
+        return 0;
+    void *lib = dlopen("libopus.so.0", RTLD_NOW);
+    if (!lib) return 0;
+    void *(*create)(int, int, int, int*) = dlsym(lib, "opus_encoder_create");
+    int (*ctl)(void*, int, ...) = dlsym(lib, "opus_encoder_ctl");
+    opus_encode_fn = dlsym(lib, "opus_encode");
+    opus_destroy_fn = dlsym(lib, "opus_encoder_destroy");
+    int err = 0;
+    if (!create || !ctl || !opus_encode_fn ||
+        !(opusEnc = create(srate, 1, 2048 /* OPUS_APPLICATION_VOIP */, &err)) || err) {
+        opusEnc = NULL;
+        return 0;
+    }
+    ctl(opusEnc, 4002 /* OPUS_SET_BITRATE */, OPUS_KBPS * 1000);
+    ctl(opusEnc, 4010 /* OPUS_SET_COMPLEXITY */, 3);
+    opusFrame = srate / 50; /* 20 ms */
+    HAL_INFO("media", "MP4 audio: Opus %u Hz, %d kbps\n", srate, OPUS_KBPS);
+    return 1;
+}
+
+/* Called with the audio threads stopped: the next start may use another rate */
+static void mp4_opus_reset(void) {
+    if (opusEnc && opus_destroy_fn) opus_destroy_fn(opusEnc);
+    opusEnc = NULL;
+    opusPos = 0;
+    opusTried = 0;
+}
+
+static void media_mp4_config(void) {
+    mp4_set_config(app_config.mp4_width, app_config.mp4_height, app_config.mp4_fps,
+        !(app_config.audio_enable && app_config.mp4_audio) ? HAL_AUDCODEC_UNSPEC :
+            mp4_opus_ready() ? MP4_ACODEC_OPUS : HAL_AUDCODEC_MP3,
+        !(app_config.audio_enable && app_config.mp4_audio) ? 0 :
+            mp4_opus_ready() ? OPUS_KBPS : app_config.audio_bitrate,
+        1, app_config.audio_srate);
+}
+
+static void mp4_opus_feed(const short *pcm, unsigned int samples) {
+    static unsigned char pkt[1500];
+    while (samples > 0) {
+        unsigned int n = opusFrame - opusPos;
+        if (n > samples) n = samples;
+        memcpy(opusPcm + opusPos, pcm, n * 2);
+        opusPos += n; pcm += n; samples -= n;
+        if (opusPos < opusFrame) break;
+        opusPos = 0;
+        int len = opus_encode_fn(opusEnc, opusPcm, opusFrame, pkt, sizeof(pkt));
+        if (len <= 2) continue; /* error or DTX */
+        pthread_mutex_lock(&mp4Mtx);
+        mp4_ingest_audio_frame((char*)pkt, len, opusFrame);
+        pthread_mutex_unlock(&mp4Mtx);
+    }
+}
+
 int save_audio_stream(hal_audframe *frame) {
 #ifdef DEBUG_AUDIO
     printf("[audio] data:%p - %02x %02x %02x %02x %02x %02x %02x %02x\n",
@@ -120,7 +191,7 @@ void *aenc_thread(void) {
              * an MP4 client or the recorder is there. Fed without one (the
              * MP3 encoder also runs for RTSP and RTMP), it grew for as long as
              * the program ran. */
-            if (record_active() || any_http_mp4()) {
+            if (!opusEnc && (record_active() || any_http_mp4())) {
                 pthread_mutex_lock(&mp4Mtx);
                 mp4_ingest_audio(mp3Buf.buf, mp3FrmSize);
                 pthread_mutex_unlock(&mp4Mtx);
@@ -154,6 +225,8 @@ void *aenc_thread(void) {
         send_pcm_to_client(&outFrame);
         if (app_config.rtsp_enable && rtsp_g711_active())
             rtsp_pcma_feed((short *)(frame_buf + 2), flen / 2);
+        if (opusEnc && app_config.mp4_audio && (record_active() || any_http_mp4()))
+            mp4_opus_feed((short *)(frame_buf + 2), flen / 2);
 
         if (!record_active() && !app_config.stream_enable && !any_http_audio() &&
             !(app_config.rtsp_enable && !rtsp_g711_active())) {
@@ -519,6 +592,7 @@ void media_audio_disable(void) {
     pthread_join(audPid, NULL);
     ringbuf_destroy(&audRing);
     shine_close(mp3Enc);
+    mp4_opus_reset();
 
     switch (plat) {
 #if defined(__ARM_PCS_VFP)
@@ -625,7 +699,7 @@ int media_audio_enable(void) {
         pthread_attr_init(&thread_attr);
         size_t stacksize;
         pthread_attr_getstacksize(&thread_attr, &stacksize);
-        size_t new_stacksize = 16384;
+        size_t new_stacksize = 256 * 1024; /* the Opus encoder needs far more than 16K */
         if (pthread_attr_setstacksize(&thread_attr, new_stacksize))
             HAL_DANGER("media", "Can't set stack size %zu\n", new_stacksize);
         if (pthread_create(
@@ -641,6 +715,12 @@ int media_audio_enable(void) {
             HAL_DANGER("media", "Can't set stack size %zu\n", stacksize);
         pthread_attr_destroy(&thread_attr);
     }
+
+    /* A restart through /api/audio can change the rate: the MP4 header has
+       to describe the codec and rate now in use */
+    pthread_mutex_lock(&mp4Mtx);
+    media_mp4_config();
+    pthread_mutex_unlock(&mp4Mtx);
 
     return ret;
 }
@@ -815,9 +895,7 @@ int media_mp4_enable(void) {
                 index, ret, errstr(ret));
         }
 
-        mp4_set_config(app_config.mp4_width, app_config.mp4_height, app_config.mp4_fps,
-            app_config.audio_enable ? HAL_AUDCODEC_MP3 : HAL_AUDCODEC_UNSPEC,
-            app_config.audio_bitrate, 1, app_config.audio_srate);
+        media_mp4_config();
     }
 
     if (ret = bind_channel(index, app_config.mp4_fps, 0))
