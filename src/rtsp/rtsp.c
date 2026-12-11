@@ -11,6 +11,7 @@
 #include "rtsp.h"
 #include "list.h"
 #include "hash.h"
+#include "../sysauth.h"
 #include "mime.h"
 #include "thread.h"
 #include "rfc.h"
@@ -447,6 +448,10 @@ static int __message_proc_sock(struct list_t *e, void *p)
                     sprintf(cred, "%s:%s", h->user, h->pass);
                     strcpy(valid, "Basic ");
                     base64_encode(valid + 6, cred, strlen(cred));
+                    if (!strcmp(h->pass, "@system")) {
+                        char *given = buf + strlen(__STR_AUTH) + 2;
+                        isAuthValid = !strncmp(given, "Basic ", 6) && sysauth_check_basic(given + 6, h->user, con->addr.sin_addr.s_addr);
+                    } else
                     isAuthValid = !strncmp(buf + strlen(__STR_AUTH) + 2, valid, strlen(valid));
              } else if (SCMP(__STR_CSEQ, buf)) {
                 ASSERT(tok = strtok_r(buf, ": ", &last), goto error);
