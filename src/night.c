@@ -1,7 +1,7 @@
 #include "night.h"
 
 char nightOn = 0;
-static bool grayscale = false, ircut = true, irled = false, manual = false;
+static bool grayscale = false, ircut = true, irled = false, manual = false, whiteled = false;
 pthread_t nightPid = 0;
 
 bool night_grayscale_on(void) { return grayscale; }
@@ -37,6 +37,17 @@ void night_irled(bool enable) {
     if (app_config.ir_led_pin != 999)
         gpio_write(app_config.ir_led_pin, enable);
     irled = enable;
+}
+
+/* Visible-light lamp (spotlight); independent of the day/night state */
+bool night_whiteled_on(void) { return whiteled; }
+
+void night_whiteled(bool enable) {
+    if (app_config.white_led_pin == 999) return;
+    /* Usable with night mode off, when the night thread has not opened the GPIO chip */
+    gpio_init();
+    if (!gpio_write(app_config.white_led_pin, enable))
+        whiteled = enable;
 }
 
 static void night_lamp(bool enable) {

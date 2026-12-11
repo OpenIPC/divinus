@@ -12,6 +12,8 @@ void gpio_deinit(void) {
 }
 
 int gpio_init(void) {
+    if (fd_gpio > 0) return EXIT_SUCCESS;
+
     const char *paths[] = {"/dev/gpiochip0", "/sys/class/gpio/gpiochip0", NULL};
     const char **path = paths;
     while (*path) {
