@@ -10,6 +10,15 @@ shine_t mp3Enc;
 unsigned int pcmPos, pcmSamp;
 short pcmSrc[SHINE_MAX_SAMPLES];
 
+static char subIndex = -1;
+static time_t subSecond;
+static unsigned int subCount, subRate;
+
+/* Frames the sub-stream encoder delivered in the last full second */
+int media_sub_rate(void) {
+    return (subIndex >= 0 && time(NULL) - subSecond <= 1) ? subRate : 0;
+}
+
 /* Raw PCM queue between the capture callback and the MP3 encoder, so the
  * capture thread only ever copies a frame and the SDK never drops buffers
  * waiting on the encode.  Newest frames are dropped when it is full. */
@@ -88,10 +97,13 @@ static void rtsp_pcma_feed(short *pcm, unsigned int samples)
         alaw[fill++] = ulaw ? pcm_to_ulaw((short)(acc / count)) : pcm_to_alaw((short)(acc / count));
         acc = 0; count = 0;
         if (fill == sizeof(alaw)) {
-            if (ulaw)
+            if (ulaw) {
                 rtp_send_pcmu(rtspHandle, alaw, sizeof(alaw));
-            else
+                if (rtspSubHandle) rtp_send_pcmu(rtspSubHandle, alaw, sizeof(alaw));
+            } else {
                 rtp_send_pcma(rtspHandle, alaw, sizeof(alaw));
+                if (rtspSubHandle) rtp_send_pcma(rtspSubHandle, alaw, sizeof(alaw));
+            }
             fill = 0;
         }
     }
@@ -125,8 +137,10 @@ void *aenc_thread(void) {
                 mp4_ingest_audio(mp3Buf.buf, mp3FrmSize);
                 pthread_mutex_unlock(&mp4Mtx);
             }
-            if (app_config.rtsp_enable && !rtsp_g711_active())
+            if (app_config.rtsp_enable && !rtsp_g711_active()) {
                 rtp_send_mp3(rtspHandle, mp3Buf.buf, mp3FrmSize);
+                if (rtspSubHandle) rtp_send_mp3(rtspSubHandle, mp3Buf.buf, mp3FrmSize);
+            }
             rtmp_ingest_audio(mp3Buf.buf, mp3FrmSize);
             mp3Buf.offset -= mp3FrmSize;
             if (mp3Buf.offset > 0)
@@ -192,6 +206,19 @@ int save_video_stream(char index, hal_vidstream *stream) {
         case HAL_VIDCODEC_H265:
         {
             char isH265 = chnState[index].payload == HAL_VIDCODEC_H265 ? 1 : 0;
+
+            /* The sub-stream only goes to its own RTSP server */
+            if (index == subIndex) {
+                time_t now = time(NULL);
+                if (now != subSecond) {
+                    subRate = now - subSecond == 1 ? subCount : 0;
+                    subCount = 0;
+                    subSecond = now;
+                }
+                subCount++;
+                if (rtspSubHandle) rtp_send_h26x(rtspSubHandle, stream, isH265);
+                break;
+            }
 
             if (app_config.mp4_enable) {
                 pthread_mutex_lock(&mp4Mtx);
@@ -322,6 +349,18 @@ void media_stop(void) {
     rtmp_close();
 }
 
+/* A client started playing on the sub-stream server */
+void request_sub_idr(void) {
+    pthread_mutex_lock(&chnMtx);
+    if (subIndex >= 0 && chnState[subIndex].enable) switch (plat) {
+#if defined(__ARM_PCS_VFP)
+        case HAL_PLATFORM_I3:  i3_video_request_idr(subIndex); break;
+#endif
+        default: break;
+    }
+    pthread_mutex_unlock(&chnMtx);
+}
+
 void request_idr(void) {
     signed char index = -1;
     pthread_mutex_lock(&chnMtx);
@@ -334,6 +373,7 @@ void request_idr(void) {
     }
     if (index != -1) switch (plat) {
 #if defined(__ARM_PCS_VFP)
+        case HAL_PLATFORM_I3:  i3_video_request_idr(index); break;
         case HAL_PLATFORM_I6:  i6_video_request_idr(index); break;
         case HAL_PLATFORM_I6C: i6c_video_request_idr(index); break;
         case HAL_PLATFORM_M6:  m6_video_request_idr(index); break;
@@ -362,6 +402,7 @@ void set_grayscale(bool active) {
     pthread_mutex_lock(&chnMtx);
     switch (plat) {
 #if defined(__ARM_PCS_VFP)
+        case HAL_PLATFORM_I3:  i3_channel_grayscale(active); break;
         case HAL_PLATFORM_I6:  i6_channel_grayscale(active); break;
         case HAL_PLATFORM_I6C: i6c_channel_grayscale(active); break;
         case HAL_PLATFORM_M6:  m6_channel_grayscale(active); break;
@@ -401,6 +442,7 @@ int take_next_free_channel(bool mainLoop) {
 int create_channel(char index, short width, short height, char framerate, char jpeg) {
     switch (plat) {
 #if defined(__ARM_PCS_VFP)
+        case HAL_PLATFORM_I3:  return i3_channel_create(index, width, height, jpeg);
         case HAL_PLATFORM_I6:  return i6_channel_create(index, width, height, jpeg);
         case HAL_PLATFORM_I6C: return i6c_channel_create(index, width, height, jpeg);
         case HAL_PLATFORM_M6:  return m6_channel_create(index, width, height, jpeg);
@@ -434,6 +476,7 @@ int create_channel(char index, short width, short height, char framerate, char j
 int bind_channel(char index, char framerate, char jpeg) {
     switch (plat) {
 #if defined(__ARM_PCS_VFP)
+        case HAL_PLATFORM_I3:  return i3_channel_bind(index, framerate);
         case HAL_PLATFORM_I6:  return i6_channel_bind(index, framerate);
         case HAL_PLATFORM_I6C: return i6c_channel_bind(index, framerate);
         case HAL_PLATFORM_M6:  return m6_channel_bind(index, framerate);
@@ -460,6 +503,7 @@ int bind_channel(char index, char framerate, char jpeg) {
 int unbind_channel(char index, char jpeg) {
     switch (plat) {
 #if defined(__ARM_PCS_VFP)
+        case HAL_PLATFORM_I3:  return i3_channel_unbind(index);
         case HAL_PLATFORM_I6:  return i6_channel_unbind(index);
         case HAL_PLATFORM_I6C: return i6c_channel_unbind(index);
         case HAL_PLATFORM_M6:  return m6_channel_unbind(index);
@@ -486,6 +530,7 @@ int unbind_channel(char index, char jpeg) {
 int media_video_disable(char index, char jpeg) {
     switch (plat) {
 #if defined(__ARM_PCS_VFP)
+        case HAL_PLATFORM_I3:  return i3_video_destroy(index);
         case HAL_PLATFORM_I6:  return i6_video_destroy(index);
         case HAL_PLATFORM_I6C: return i6c_video_destroy(index);
         case HAL_PLATFORM_M6:  return m6_video_destroy(index);
@@ -522,6 +567,7 @@ void media_audio_disable(void) {
 
     switch (plat) {
 #if defined(__ARM_PCS_VFP)
+        case HAL_PLATFORM_I3:  i3_audio_deinit(); break;
         case HAL_PLATFORM_I6:  i6_audio_deinit(); break;
         case HAL_PLATFORM_I6C: i6c_audio_deinit(); break;
         case HAL_PLATFORM_M6:  m6_audio_deinit(); break;
@@ -555,6 +601,7 @@ int media_audio_enable(void) {
 
     switch (plat) {
 #if defined(__ARM_PCS_VFP)
+        case HAL_PLATFORM_I3:  ret = i3_audio_init(app_config.audio_srate, app_config.audio_gain); break;
         case HAL_PLATFORM_I6:  ret = i6_audio_init(app_config.audio_srate, app_config.audio_gain); break;
         case HAL_PLATFORM_I6C: ret = i6c_audio_init(app_config.audio_srate, app_config.audio_gain); break;
         case HAL_PLATFORM_M6:  ret = m6_audio_init(app_config.audio_srate, app_config.audio_gain); break;
@@ -667,6 +714,14 @@ int media_mjpeg_disable(void) {
 int media_mjpeg_enable(void) {
     int ret;
 
+    /* Infinity3 has one scaled output besides the main picture; the
+     * sub-stream and MJPEG cannot both have it. */
+    if (plat == HAL_PLATFORM_I3 && subIndex >= 0) {
+        HAL_WARNING("media", "MJPEG is not available while the sub-stream is on\n");
+        app_config.mjpeg_enable = false;
+        return EXIT_FAILURE;
+    }
+
     int index = take_next_free_channel(true);
 
     if (ret = create_channel(index, app_config.mjpeg_width,
@@ -680,6 +735,7 @@ int media_mjpeg_enable(void) {
 
     {
         hal_vidconfig config;
+        memset(&config, 0, sizeof(config));
         config.width = app_config.mjpeg_width;
         config.height = app_config.mjpeg_height;
         config.codec = HAL_VIDCODEC_MJPG;
@@ -691,6 +747,7 @@ int media_mjpeg_enable(void) {
 
         switch (plat) {
 #if defined(__ARM_PCS_VFP)
+            case HAL_PLATFORM_I3:  ret = i3_video_create(index, &config); break;
             case HAL_PLATFORM_I6:  ret = i6_video_create(index, &config); break;
             case HAL_PLATFORM_I6C: ret = i6c_video_create(index, &config); break;
             case HAL_PLATFORM_M6:  ret = m6_video_create(index, &config); break;
@@ -742,6 +799,8 @@ int media_mp4_disable(void) {
         if (!chnState[i].enable) continue;
         if (chnState[i].payload != HAL_VIDCODEC_H264 &&
             chnState[i].payload != HAL_VIDCODEC_H265) continue;
+        /* The sub-stream has its own settings and keeps running */
+        if (i == subIndex) continue;
 
         if (ret = unbind_channel(i, 1))
             HAL_ERROR("media", "Unbinding channel %d failed with %#x!\n%s\n",
@@ -771,6 +830,7 @@ int media_mp4_enable(void) {
 
     {
         hal_vidconfig config;
+        memset(&config, 0, sizeof(config));
         config.width = app_config.mp4_width;
         config.height = app_config.mp4_height;
         config.codec = app_config.mp4_codecH265 ?
@@ -784,6 +844,7 @@ int media_mp4_enable(void) {
 
         switch (plat) {
 #if defined(__ARM_PCS_VFP)
+            case HAL_PLATFORM_I3:  ret = i3_video_create(index, &config); break;
             case HAL_PLATFORM_I6:  ret = i6_video_create(index, &config); break;
             case HAL_PLATFORM_I6C: ret = i6c_video_create(index, &config); break;
             case HAL_PLATFORM_M6:  ret = m6_video_create(index, &config); break;
@@ -832,12 +893,74 @@ int media_mp4_enable(void) {
     return EXIT_SUCCESS;
 }
 
+/* Second, smaller H.264 stream (for grids, phones, motion analysis) served by
+ * its own RTSP instance. Only wired up for platforms that were tested.
+ * It runs at the main stream's frame rate: on Infinity3 the encoder's rate
+ * only steers the bitrate, no frames are dropped. */
+int media_sub_enable(void) {
+    int ret = EXIT_FAILURE;
+    if (plat != HAL_PLATFORM_I3) return EXIT_SUCCESS;
+
+    int index = take_next_free_channel(true);
+    if (index < 0) return EXIT_FAILURE;
+    if (ret = create_channel(index, app_config.sub_width, app_config.sub_height,
+        app_config.mp4_fps, 0)) {
+        chnState[index].enable = false;
+        HAL_ERROR("media", "Creating sub channel %d failed with %#x!\n%s\n",
+            index, ret, errstr(ret));
+        return ret;
+    }
+
+    hal_vidconfig config;
+    memset(&config, 0, sizeof(config));
+    config.width = app_config.sub_width;
+    config.height = app_config.sub_height;
+    config.codec = HAL_VIDCODEC_H264;
+    config.mode = HAL_VIDMODE_CBR;
+    config.profile = app_config.mp4_profile;
+    config.gop = app_config.sub_gop;
+    config.framerate = app_config.mp4_fps;
+    config.bitrate = app_config.sub_bitrate;
+    config.maxBitrate = app_config.sub_bitrate * 5 / 4;
+#if defined(__ARM_PCS_VFP)
+    ret = i3_video_create(index, &config);
+#endif
+    if (ret) {
+        media_video_disable(index, 0);
+        chnState[index].enable = false;
+        HAL_ERROR("media", "Creating sub encoder %d failed with %#x!\n%s\n",
+            index, ret, errstr(ret));
+        return ret;
+    }
+    if (ret = bind_channel(index, app_config.mp4_fps, 0)) {
+        media_video_disable(index, 0);
+        chnState[index].enable = false;
+        HAL_ERROR("media", "Binding sub channel %d failed with %#x!\n%s\n",
+            index, ret, errstr(ret));
+        return ret;
+    }
+    subIndex = index;
+    return EXIT_SUCCESS;
+}
+
 int sdk_start(void) {
     int ret;
 
     switch (plat) {
 #if defined(__ARM_PCS_VFP)
-        case HAL_PLATFORM_I3:  ret = i3_hal_init(); break;
+        case HAL_PLATFORM_I3: {
+            /* The scaler output for the sub-stream takes its size from the
+             * vendor property store, not from the channel attributes */
+            char num[12];
+            if (app_config.sub_enable) {
+                sprintf(num, "%u", app_config.sub_width);
+                i3_property_set("mi.vi.sub.width", num);
+                sprintf(num, "%u", app_config.sub_height);
+                i3_property_set("mi.vi.sub.height", num);
+            }
+            ret = i3_hal_init();
+            break;
+        }
         case HAL_PLATFORM_I6:  ret = i6_hal_init(); break;
         case HAL_PLATFORM_I6C: ret = i6c_hal_init(); break;
         case HAL_PLATFORM_M6:  ret = m6_hal_init(); break;
@@ -865,6 +988,10 @@ int sdk_start(void) {
 
     switch (plat) {
 #if defined(__ARM_PCS_VFP)
+        case HAL_PLATFORM_I3:
+            i3_aud_cb = save_audio_stream;
+            i3_vid_cb = save_video_stream;
+            break;
         case HAL_PLATFORM_I6:
             i6_aud_cb = save_audio_stream;
             i6_vid_cb = save_video_stream;
@@ -970,6 +1097,8 @@ int sdk_start(void) {
 
     switch (plat) {
 #if defined(__ARM_PCS_VFP)
+        case HAL_PLATFORM_I3:  ret = i3_pipeline_create(0, width,
+            height, app_config.mirror, app_config.flip, framerate); break;
         case HAL_PLATFORM_I6:  ret = i6_pipeline_create(0, width,
             height, app_config.mirror, app_config.flip, framerate); break;
         case HAL_PLATFORM_I6C: ret = i6c_pipeline_create(0, width,
@@ -1028,6 +1157,9 @@ int sdk_start(void) {
     if (app_config.mp4_enable && (ret = media_mp4_enable()))
         HAL_ERROR("media", "MP4 initialization failed with %#x!\n", ret);
 
+    if (rtspSubHandle && (ret = media_sub_enable()))
+        HAL_WARNING("media", "Sub-stream is not available\n");
+
     if (app_config.mjpeg_enable && (ret = media_mjpeg_enable()))
         HAL_ERROR("media", "MJPEG initialization failed with %#x!\n", ret);
 
@@ -1083,6 +1215,7 @@ int sdk_stop(void) {
 
     switch (plat) {
 #if defined(__ARM_PCS_VFP)
+        case HAL_PLATFORM_I3:  i3_video_destroy_all(); break;
         case HAL_PLATFORM_I6:  i6_video_destroy_all(); break;
         case HAL_PLATFORM_I6C: i6c_video_destroy_all(); break;
         case HAL_PLATFORM_M6:  m6_video_destroy_all(); break;
@@ -1107,6 +1240,7 @@ int sdk_stop(void) {
 
     switch (plat) {
 #if defined(__ARM_PCS_VFP)
+        case HAL_PLATFORM_I3:  i3_pipeline_destroy(); break;
         case HAL_PLATFORM_I6:  i6_pipeline_destroy(); break;
         case HAL_PLATFORM_I6C: i6c_pipeline_destroy(); break;
         case HAL_PLATFORM_M6:  m6_pipeline_destroy(); break;

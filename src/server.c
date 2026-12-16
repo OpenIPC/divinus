@@ -1601,6 +1601,68 @@ void respond_request(http_request_t *req) {
         return;
     }
 
+    if (EQUALS(req->uri, "/api/sub")) {
+        /* The scaler size is read once when the vendor library loads and the
+         * second RTSP server is set up at start, so a change is saved and the
+         * streamer restarts itself. */
+        char changed = 0;
+        if (req->query) {
+            char *remain;
+            while (req->query) {
+                char *value = split(&req->query, "&");
+                if (!value || !*value) continue;
+                unescape_uri(value);
+                char *key = split(&value, "=");
+                if (!key || !*key || !value || !*value) continue;
+                if (EQUALS(key, "enable")) {
+                    bool on = EQUALS_CASE(value, "true") || EQUALS(value, "1");
+                    if (on != app_config.sub_enable) changed = 1;
+                    app_config.sub_enable = on;
+                    continue;
+                }
+                long result = strtol(value, &remain, 10);
+                if (remain == value) continue;
+                unsigned int *field = NULL;
+                long min = 1, max = INT_MAX;
+                if (EQUALS(key, "size")) {
+                    /* "640x360" */
+                    long h = *remain == 'x' ? strtol(remain + 1, NULL, 10) : 0;
+                    /* Sizes the Infinity3 scaler was seen to deliver; others give
+                     * no frames or stop the pipeline. */
+                    if (!((result == 640 && (h == 360 || h == 480)) || (result == 704 && h == 576)))
+                        continue;
+                    if (result != app_config.sub_width || h != app_config.sub_height) changed = 1;
+                    app_config.sub_width = result;
+                    app_config.sub_height = h;
+                    continue;
+                }
+                else if (EQUALS(key, "gop")) { field = &app_config.sub_gop; max = UCHAR_MAX; }
+                else if (EQUALS(key, "bitrate")) { field = &app_config.sub_bitrate; min = 32; max = 8192; }
+                else if (EQUALS(key, "rtsp_port")) { field = &app_config.sub_rtsp_port; max = USHRT_MAX; }
+                if (!field || result < min || result > max) continue;
+                if (field == &app_config.sub_rtsp_port &&
+                    (result == app_config.rtsp_port || result == app_config.web_port)) continue;
+                if (*field != result) changed = 1;
+                *field = result;
+            }
+        }
+
+        respLen = sprintf(response,
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: application/json;charset=UTF-8\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+            "{\"enable\":%s,\"size\":\"%dx%d\",\"gop\":%d,\"bitrate\":%d,"
+            "\"rtsp_port\":%d,\"measured\":\"%d fps\",\"restarting\":%s}",
+            app_config.sub_enable ? "true" : "false", app_config.sub_width, app_config.sub_height,
+            app_config.sub_gop, app_config.sub_bitrate,
+            app_config.sub_rtsp_port, media_sub_rate(), changed ? "true" : "false");
+        send_and_close(req->clntFd, response, respLen);
+        if (changed && !app_config_save())
+            kill(getpid(), SIGHUP);
+        return;
+    }
+
     if (EQUALS(req->uri, "/api/status")) {
         struct sysinfo si;
         sysinfo(&si);
