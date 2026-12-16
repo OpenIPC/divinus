@@ -1330,6 +1330,33 @@ void respond_request(http_request_t *req) {
         send_and_close(req->clntFd, response, respLen);
         return;
     }
+    if (EQUALS(req->uri, "/api/lamp")) {
+        /* White lamp only; unlike /api/night this leaves the day/night logic alone */
+        while (req->query) {
+            char *value = split(&req->query, "&");
+            if (!value || !*value) continue;
+            unescape_uri(value);
+            char *key = split(&value, "=");
+            if (!key || !*key) continue;
+            if (EQUALS(key, "toggle") ||
+                (EQUALS(key, "on") && value && EQUALS_CASE(value, "toggle")))
+                night_whiteled(!night_whiteled_on());
+            else if (EQUALS(key, "on") && value) {
+                if (EQUALS_CASE(value, "true") || EQUALS(value, "1"))
+                    night_whiteled(1);
+                else if (EQUALS_CASE(value, "false") || EQUALS(value, "0"))
+                    night_whiteled(0);
+            }
+        }
+        respLen = sprintf(response,
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: application/json;charset=UTF-8\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+            "{\"on\":%s}", night_whiteled_on() ? "true" : "false");
+        send_and_close(req->clntFd, response, respLen);
+        return;
+    }
     if (EQUALS(req->uri, "/api/night")) {
         if (req->query) {
             char *remain;
@@ -1373,6 +1400,11 @@ void respond_request(http_request_t *req) {
                         night_irled(1);
                     else if (EQUALS_CASE(value, "false") || EQUALS(value, "0"))
                         night_irled(0);
+                } else if (EQUALS(key, "whiteled")) {
+                    if (EQUALS_CASE(value, "true") || EQUALS(value, "1"))
+                        night_whiteled(1);
+                    else if (EQUALS_CASE(value, "false") || EQUALS(value, "0"))
+                        night_whiteled(0);
                 } else if (EQUALS(key, "irled_pin")) {
                     short result = strtol(value, &remain, 10);
                     if (remain != value)
@@ -1398,11 +1430,12 @@ void respond_request(http_request_t *req) {
             "Connection: close\r\n"
             "\r\n"
             "{\"active\":%s,\"manual\":%s,\"grayscale\":%s,\"ircut\":%s,\"ircut_pin1\":%d,\"ircut_pin2\":%d,"
-            "\"irled\":%s,\"irled_pin\":%d,\"irsense_pin\":%d,\"adc_device\":\"%s\",\"adc_threshold\":%d}",
+            "\"irled\":%s,\"whiteled\":%s,\"irled_pin\":%d,\"irsense_pin\":%d,\"adc_device\":\"%s\",\"adc_threshold\":%d}",
             app_config.night_mode_enable ? "true" : "false", night_manual_on() ? "true" : "false",
             night_grayscale_on() ? "true" : "false",
             night_ircut_on() ? "true" : "false", app_config.ir_cut_pin1, app_config.ir_cut_pin2,
-            night_irled_on() ? "true" : "false", app_config.ir_led_pin, app_config.ir_sensor_pin,
+            night_irled_on() ? "true" : "false", night_whiteled_on() ? "true" : "false",
+            app_config.ir_led_pin, app_config.ir_sensor_pin,
             app_config.adc_device, app_config.adc_threshold);
         send_and_close(req->clntFd, response, respLen);
         return;
