@@ -37,6 +37,8 @@ struct AppConfig {
     char adc_device[128];
     hal_light night_lamp;
     int adc_threshold;
+    unsigned int exposure_night;
+    unsigned int exposure_day;
 
     // [isp]
     bool mirror;
