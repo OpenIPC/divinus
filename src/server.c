@@ -984,6 +984,47 @@ void respond_request(http_request_t *req) {
         return;
     }
 
+    if (EQUALS(req->uri, "/api/speak")) {
+        /* Talk-back: the body is raw 16 kHz mono signed 16-bit PCM.
+         * The speaker uses the audio library loaded with the microphone, so
+         * it needs audio enabled. GET reports the state, ?volume=0..94 sets
+         * the volume (null until set), POST plays the body. */
+        const char *status = "503 Service Unavailable";
+        int volume = -1;
+#if defined(__ARM_PCS_VFP)
+        if (plat == HAL_PLATFORM_I3 && app_config.audio_enable) {
+            status = "200 OK";
+            char *vol = req->query ? strstr(req->query, "volume=") : NULL;
+            if (vol) {
+                char *end;
+                long v = strtol(vol + 7, &end, 10);
+                if (end == vol + 7 || (*end && *end != '&') || v < 0 || v > 94)
+                    status = "400 Bad Request";
+                else if (i3_speaker_volume(v) != v)
+                    status = "503 Service Unavailable";
+            }
+            if (status[0] == '2' && EQUALS(req->method, "POST")) {
+                if (req->paysize < 2 || req->paysize % 2 ||
+                    req->total < req->header_len + req->paysize)
+                    status = "400 Bad Request";
+                else if (i3_speaker_write((short*)req->payload, req->paysize / 2))
+                    status = "503 Service Unavailable";
+            }
+            volume = i3_speaker_volume(-1);
+        }
+#endif
+        char volText[12] = "null";
+        if (volume >= 0) sprintf(volText, "%d", volume);
+        respLen = sprintf(response,
+            "HTTP/1.1 %s\r\n"
+            "Content-Type: application/json;charset=UTF-8\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+            "{\"ok\":%s,\"volume\":%s}", status,
+            status[0] == '2' ? "true" : "false", volText);
+        send_and_close(req->clntFd, response, respLen);
+        return;
+    }
     if (EQUALS(req->uri, "/api/cmd")) {
         int result = -1;
         if (req->query) {

@@ -81,6 +81,7 @@ struct AppConfig {
     unsigned int audio_bitrate;
     int audio_gain;
     unsigned int audio_srate;
+    int audio_speaker_amp_pin;
 
     // [mp4]
     bool mp4_enable;
