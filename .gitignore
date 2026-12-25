@@ -5,3 +5,5 @@
 /toolchain
 compile_flags.txt
 divinus
+
+/src/.motion-*
