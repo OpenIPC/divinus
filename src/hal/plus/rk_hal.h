@@ -23,6 +23,12 @@ extern hal_chnstate rk_state[RK_VENC_CHN_NUM];
 extern int (*rk_aud_cb)(hal_audframe*);
 extern int (*rk_vid_cb)(char, hal_vidstream*);
 
+#ifdef RK_MOTION
+enum { RK_MOTION_CHANNEL = 3 };
+void rk_motion_start(const char *backend, unsigned height, unsigned fps, int mirror, int flip);
+void rk_motion_stop(void);
+#endif
+
 void rk_hal_deinit(void);
 int rk_hal_init(void);
 

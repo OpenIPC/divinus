@@ -37,6 +37,41 @@ This document describes the fields that can be found within a configuration file
 - **flip**: Boolean to turn on image flipping (default: `false`).
 - **antiflicker**: Antiflicker setting in Hz (default: `60`).
 
+## Motion detection on Rockchip RV11xx
+
+The default build omits the detector. For ARM hard-float builds, use
+`make -C src MOTION=cpu` with your usual `CC` and `OPT` settings for the
+standalone C implementation. Use `MOTION=rve` to include both backends.
+Set `PKG_CONFIG` to the target wrapper for [libopenrve](https://github.com/Eddddddddy/libopenrve)
+0.2.1 or later. A shared build needs `libopenrve.so.0` at startup, even
+when detection is off. The accelerator requires `/dev/rve` and a compatible
+standard `/dev/dma_heap/cma`.
+
+Add this section to divinus.yaml and restart Divinus to select a backend.
+
+```yaml
+motion:
+  backend: auto
+```
+
+- `off` (default) starts no worker. An unknown value disables detection.
+- `auto` tries RVE first and uses CPU if initialization fails.
+- `cpu` uses only the CPU.
+- `rve` disables detection if the accelerator cannot be initialized.
+
+The worker reserves VPSS channel 3 at 640×360 NV12 and requests up to 10 fps.
+It copies only luma and returns the frame before processing. The first frame
+seeds the comparison. A change greater than 24 luma levels is followed by a
+3×3 opening and 8-connected labeling. Regions of at least 160 pixels count.
+An incomplete RVE region table triggers a CPU recount of that frame pair.
+A capture or processing failure stops the worker independently of encoding.
+
+The `[motion]` log reports `start` after two consecutive hits and `stop`
+after five misses. It gives the region count, total qualifying area, largest
+area and inclusive left,top-right,bottom coordinates on the detection grid.
+This is frame differencing. Lighting changes can trigger it and stationary
+objects stop producing hits. It does not control recording.
+
 ## mDNS section
 
 - **enable**: Boolean to turn on mDNS announcer, lets LAN users access the device by a domain name, its configured hostname followed by .local (default: `false`).

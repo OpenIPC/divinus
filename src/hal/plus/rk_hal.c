@@ -27,6 +27,138 @@ char _rk_vi_pipe = 0;
 char _rk_vpss_chn = 0;
 char _rk_vpss_grp = 0;
 
+#ifdef RK_MOTION
+#include "../../motion.h"
+
+/* Linear VPSS frame descriptor. Keep the full metadata for ReleaseChnFrame. */
+typedef struct {
+    void *block;
+    rk_common_dim size, padded;
+    int field;
+    rk_common_pixfmt pixel;
+    rk_common_vidfmt format;
+    rk_common_compr compression;
+    rk_common_hdr hdr;
+    int gamut;
+    void *plane[2];
+    unsigned sequence;
+    uint64_t pts, privateData;
+    unsigned flags;
+} rk_motion_frame;
+
+static struct {
+    pthread_t thread;
+    bool started;
+    struct motion *detector;
+    int (*get)(int, int, rk_motion_frame *, int);
+    int (*release)(int, int, const rk_motion_frame *);
+    int (*invalidate)(void *, int);
+} md;
+
+#ifdef DEBUG_MOTION
+static unsigned long long motion_us(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (unsigned long long)t.tv_sec * 1000000 + t.tv_nsec / 1000;
+}
+#endif
+
+static void *rk_motion_thread(void *unused)
+{
+    (void)unused;
+    int misses = 0;
+    bool warned = false;
+    while (keepRunning) {
+        rk_motion_frame f = {0};
+        if (md.get(_rk_vpss_grp, RK_MOTION_CHANNEL, &f, 250)) {
+            if (++misses < 8) continue;
+            HAL_WARNING("motion", "No VPSS frames, stopping detection.\n");
+            break;
+        }
+        misses = 0;
+#ifdef DEBUG_MOTION
+        unsigned long long start = motion_us();
+#endif
+        int failed = !f.block || f.pixel != RK_PIXFMT_YUV420SP ||
+            f.format != RK_VIDFMT_LINEAR || f.compression != RK_COMPR_NONE ||
+            f.size.width != MOTION_WIDTH || f.size.height != MOTION_HEIGHT ||
+            f.padded.width < MOTION_WIDTH || f.padded.height < MOTION_HEIGHT ||
+            md.invalidate(f.block, 1) ||
+            motion_load(md.detector, (uint8_t *)rk_mb.fnGetData(f.block), f.padded.width);
+        int released = md.release(_rk_vpss_grp, RK_MOTION_CHANNEL, &f);
+#ifdef DEBUG_MOTION
+        unsigned long long copied = motion_us();
+#endif
+        struct motion_result result;
+        if (failed || released || motion_step(md.detector, &result)) {
+            HAL_WARNING("motion", "Frame or detector error, stopping detection.\n");
+            break;
+        }
+#ifdef DEBUG_MOTION
+        unsigned long long end = motion_us();
+        HAL_INFO("motion", "pts=%llu start=%llu copy=%llu end=%llu regions=%u pixels=%u active=%d recovered=%d\n",
+            (unsigned long long)f.pts, start, copied, end,
+            result.count, result.pixels, result.active, result.recovered);
+#endif
+        if (result.recovered && !warned) {
+            HAL_WARNING("motion", "Incomplete RVE region table, recomputed on CPU.\n");
+            warned = true;
+        }
+        if (result.changed) {
+            struct motion_box b = result.largest;
+            HAL_INFO("motion", "%s regions=%u pixels=%u largest=%u box=%u,%u-%u,%u\n",
+                result.active ? "start" : "stop", result.count, result.pixels,
+                b.area, b.left, b.top, b.right, b.bottom);
+        }
+    }
+    rk_vpss.fnDisableChannel(_rk_vpss_grp, RK_MOTION_CHANNEL);
+    motion_close(md.detector);
+    return NULL;
+}
+
+void rk_motion_start(const char *backend, unsigned height, unsigned fps, int mirror, int flip)
+{
+    if (!fps || rk_state[RK_MOTION_CHANNEL].enable) {
+        HAL_WARNING("motion", "VPSS channel unavailable.\n");
+        return;
+    }
+    md.get = hal_symbol_load("motion", rk_vpss.handle, "RK_MPI_VPSS_GetChnFrame");
+    md.release = hal_symbol_load("motion", rk_vpss.handle, "RK_MPI_VPSS_ReleaseChnFrame");
+    md.invalidate = hal_symbol_load("motion", rk_sys.handle, "RK_MPI_SYS_MmzFlushCache");
+    if (!md.get || !md.release || !md.invalidate) return;
+
+    /* On RV1103, separate synchronous jobs win under 1080p encode load. */
+    md.detector = motion_open(backend, height < 1080);
+    if (!md.detector) {
+        HAL_WARNING("motion", "Backend %s unavailable, detection disabled.\n", backend);
+        return;
+    }
+    rk_vpss_chn channel = { .chnMode = RK_VPSS_CMODE_USER,
+        .dest = { MOTION_WIDTH, MOTION_HEIGHT }, .pixFmt = RK_PIXFMT_YUV420SP,
+        .hdr = RK_HDR_SDR8, .srcFps = fps, .dstFps = MIN(fps, 10),
+        .mirror = mirror, .flip = flip, .depth = 1, .privFrmBufCnt = 2 };
+    if (!rk_vpss.fnSetChannelConfig(_rk_vpss_grp, RK_MOTION_CHANNEL, &channel) &&
+        !rk_vpss.fnEnableChannel(_rk_vpss_grp, RK_MOTION_CHANNEL)) {
+        HAL_INFO("motion", "requested=%s backend=%s %ux%u\n", backend,
+            motion_backend(md.detector), MOTION_WIDTH, MOTION_HEIGHT);
+        if (!pthread_create(&md.thread, NULL, rk_motion_thread, NULL)) {
+            md.started = true;
+            return;
+        }
+        rk_vpss.fnDisableChannel(_rk_vpss_grp, RK_MOTION_CHANNEL);
+    }
+    HAL_WARNING("motion", "Cannot start detection.\n");
+    motion_close(md.detector);
+}
+
+void rk_motion_stop(void)
+{
+    if (md.started) pthread_join(md.thread, NULL);
+    md.started = false;
+}
+#endif
+
 void rk_hal_deinit(void)
 {
     rk_vpss_unload(&rk_vpss);

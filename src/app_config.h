@@ -46,6 +46,10 @@ struct AppConfig {
     // [osd]
     bool osd_enable;
 
+#ifdef RK_MOTION
+    char motion_backend[8];
+#endif
+
     // [mdns]
     bool mdns_enable;
 

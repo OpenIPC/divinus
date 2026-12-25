@@ -388,6 +388,10 @@ void set_grayscale(bool active) {
 int take_next_free_channel(bool mainLoop) {
     pthread_mutex_lock(&chnMtx);
     for (int i = 0; i < chnCount; i++) {
+#if defined(RK_MOTION) && defined(__ARM_PCS_VFP)
+        if (plat == HAL_PLATFORM_RK && i == RK_MOTION_CHANNEL &&
+            !EQUALS(app_config.motion_backend, "off")) continue;
+#endif
         if (chnState[i].enable) continue;
         chnState[i].enable = true;
         chnState[i].mainLoop = mainLoop;
@@ -1070,12 +1074,21 @@ int sdk_start(void) {
 #endif
         }
 
+#if defined(RK_MOTION) && defined(__ARM_PCS_VFP)
+    if (plat == HAL_PLATFORM_RK && !EQUALS(app_config.motion_backend, "off"))
+        rk_motion_start(app_config.motion_backend, height, framerate,
+            app_config.mirror, app_config.flip);
+#endif
+
     HAL_INFO("media", "SDK has started successfully!\n");
 
     return EXIT_SUCCESS;
 }
 
 int sdk_stop(void) {
+#if defined(RK_MOTION) && defined(__ARM_PCS_VFP)
+    if (plat == HAL_PLATFORM_RK) rk_motion_stop();
+#endif
     pthread_join(vidPid, NULL);
 
     if (app_config.jpeg_enable)

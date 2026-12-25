@@ -120,6 +120,10 @@ int app_config_save(void) {
     fprintf(file, "  flip: %s\n", app_config.flip ? "true" : "false");
     fprintf(file, "  antiflicker: %d\n", app_config.antiflicker);
 
+#ifdef RK_MOTION
+    fprintf(file, "motion:\n  backend: %s\n", app_config.motion_backend);
+#endif
+
     fprintf(file, "mdns:\n");
     fprintf(file, "  enable: %s\n", app_config.mdns_enable ? "true" : "false");
 
@@ -412,6 +416,19 @@ enum ConfigError app_config_parse(void) {
     if (err != CONFIG_OK)
         goto RET_ERR;
     parse_int(&ini, "isp", "antiflicker", -1, 60, &app_config.antiflicker);
+
+#ifdef RK_MOTION
+    strcpy(app_config.motion_backend, "off");
+    parse_param_value_n(&ini, "motion", "backend", app_config.motion_backend,
+        sizeof(app_config.motion_backend));
+    if (!EQUALS(app_config.motion_backend, "off") &&
+        !EQUALS(app_config.motion_backend, "cpu") &&
+        !EQUALS(app_config.motion_backend, "auto") &&
+        !EQUALS(app_config.motion_backend, "rve")) {
+        HAL_WARNING("motion", "Unknown backend, disabling detection.\n");
+        strcpy(app_config.motion_backend, "off");
+    }
+#endif
 
     parse_bool(&ini, "mdns", "enable", &app_config.mdns_enable);
 
