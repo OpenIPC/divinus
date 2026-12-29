@@ -23,6 +23,17 @@ void night_ircut(bool enable) {
     bool has1 = app_config.ir_cut_pin1 != 999;
     bool has2 = app_config.ir_cut_pin2 != 999;
 
+    if (app_config.ir_cut_enable_pin != 999) {
+        /* The other pins only give the direction, and keep their level */
+        if (has1 && gpio_write(app_config.ir_cut_pin1, !enable)) return;
+        if (has2 && gpio_write(app_config.ir_cut_pin2, enable)) return;
+        gpio_write(app_config.ir_cut_enable_pin, true);
+        usleep(app_config.pin_switch_delay_us * 100);
+        gpio_write(app_config.ir_cut_enable_pin, false);
+        ircut = enable;
+        return;
+    }
+
     if (has1) gpio_write(app_config.ir_cut_pin1, !enable);
     if (has2) gpio_write(app_config.ir_cut_pin2, enable);
     if (has1 || has2) {
@@ -79,6 +90,9 @@ void night_mode(bool enable) {
 
 void *night_thread(void) {
     gpio_init();
+    /* A crash during a pulse can have left the filter powered */
+    if (app_config.ir_cut_enable_pin != 999)
+        gpio_write(app_config.ir_cut_enable_pin, false);
     usleep(10000);
 
     if (!manual) night_mode(night_mode_on());
