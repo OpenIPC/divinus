@@ -23,6 +23,7 @@ This document describes the fields that can be found within a configuration file
 - **enable**: Boolean to activate night mode support.
 - **ir_cut_pin1**: GPIO number for IR cut filter control (normal state pin).
 - **ir_cut_pin2**: GPIO number for IR cut filter control (inverted state pin).
+- **ir_cut_enable_pin**: GPIO number that powers the IR cut filter, on boards with separate direction and enable pins. `ir_cut_pin1` (high at night) or `ir_cut_pin2` (high by day) then only sets the direction and keeps its level, and this pin gets the pulse.
 - **ir_led_pin**: GPIO number for IR LED control.
 - **ir_sensor_pin**: GPIO number for PIR motion sensor or similar digital toggle; `999` means no sensor (default).
 - **check_interval_s**: Interval in seconds to check night mode conditions.

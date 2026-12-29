@@ -30,6 +30,7 @@ struct AppConfig {
     bool night_mode_enable;
     unsigned int ir_cut_pin1;
     unsigned int ir_cut_pin2;
+    unsigned int ir_cut_enable_pin;
     unsigned int ir_led_pin;
     unsigned int ir_sensor_pin;
     unsigned int check_interval_s;
