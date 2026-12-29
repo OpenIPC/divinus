@@ -33,7 +33,41 @@ int gpio_init(void) {
     return EXIT_SUCCESS;
 }
 
+#ifdef GPIO_V2_GET_LINE_IOCTL
+/* Version 2 of the interface came with Linux 5.10, and newer kernels can be
+ * built without version 1. A kernel that lacks one of them answers EINVAL. */
+static int gpio_request_v2(char pin, bool output, bool value) {
+    struct gpio_v2_line_request req = { .offsets[0] = pin, .num_lines = 1,
+        .consumer = "divinus",
+        .config.flags = output ? GPIO_V2_LINE_FLAG_OUTPUT : GPIO_V2_LINE_FLAG_INPUT };
+
+    if (output) {
+        req.config.num_attrs = 1;
+        req.config.attrs[0].mask = 1;
+        req.config.attrs[0].attr.id = GPIO_V2_LINE_ATTR_ID_OUTPUT_VALUES;
+        req.config.attrs[0].attr.values = value;
+    }
+
+    return ioctl(fd_gpio, GPIO_V2_GET_LINE_IOCTL, &req) == -1 ? -1 : req.fd;
+}
+#endif
+
 int gpio_read(char pin, bool *value) {
+#ifdef GPIO_V2_GET_LINE_IOCTL
+    int fd = gpio_request_v2(pin, false, false);
+    if (fd >= 0) {
+        struct gpio_v2_line_values line = { .mask = 1 };
+        int err = ioctl(fd, GPIO_V2_LINE_GET_VALUES_IOCTL, &line) == -1 ? errno : 0;
+        close(fd);
+        if (err)
+            HAL_ERROR("gpio", "Unable to read the value of GPIO pin %d (error #%d)!\n", pin, err);
+        *value = line.bits & 1;
+        return EXIT_SUCCESS;
+    }
+    if (errno != EINVAL)
+        HAL_ERROR("gpio", "Unable to request a read on GPIO pin %d (error #%d)!\n", pin, errno);
+#endif
+
     struct gpiohandle_request req = { .lineoffsets[0] = pin, .lines = 1, 
         .flags = GPIOHANDLE_REQUEST_INPUT };
 
@@ -54,6 +88,16 @@ int gpio_read(char pin, bool *value) {
 }
 
 int gpio_write(char pin, bool value) {
+#ifdef GPIO_V2_GET_LINE_IOCTL
+    int fd = gpio_request_v2(pin, true, value);
+    if (fd >= 0) {
+        close(fd);
+        return EXIT_SUCCESS;
+    }
+    if (errno != EINVAL)
+        HAL_ERROR("gpio", "Unable to request a write on GPIO pin %d (error #%d)!\n", pin, errno);
+#endif
+
     struct gpiohandle_request req = { .default_values[0] = value, .lineoffsets[0] = pin,
         .lines = 1, .flags = GPIOHANDLE_REQUEST_OUTPUT };
 
